@@ -268,6 +268,8 @@ test {
     _ = @import("ui.zig");
     _ = @import("commands/build.zig");
     _ = @import("commands/slots.zig");
+    _ = @import("sim/json.zig");
+    _ = @import("sim/plist.zig");
     _ = @import("slot/acquire.zig");
     _ = @import("slot/args.zig");
     _ = @import("slot/env.zig");
