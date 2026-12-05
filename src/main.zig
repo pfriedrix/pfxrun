@@ -419,6 +419,10 @@ test {
     _ = @import("slot/products.zig");
     _ = @import("slot/state.zig");
     _ = @import("slot/sync.zig");
+    _ = @import("xcode/derived.zig");
+    _ = @import("xcode/plist.zig");
+    _ = @import("xcode/settings.zig");
+    _ = @import("xcode/workspace.zig");
 }
 
 fn describe(err: anyerror) []const u8 {
