@@ -20,7 +20,6 @@ const Code = struct {
     const red = "\x1b[31m";
     const green = "\x1b[32m";
     const yellow = "\x1b[33m";
-    const cyan = "\x1b[36m";
 };
 
 pub const Painted = struct {
@@ -48,9 +47,6 @@ pub fn green(text: []const u8) Painted {
 pub fn yellow(text: []const u8) Painted {
     return .{ .code = Code.yellow, .text = text };
 }
-pub fn cyan(text: []const u8) Painted {
-    return .{ .code = Code.cyan, .text = text };
-}
 
 pub const Ui = struct {
     io: Io,
@@ -72,10 +68,6 @@ pub const Ui = struct {
 
     pub fn warn(self: Ui, comptime fmt: []const u8, args: anytype) void {
         self.log().print("{f} " ++ fmt ++ "\n", .{yellow("!")} ++ args) catch {};
-    }
-
-    pub fn step(self: Ui, comptime fmt: []const u8, args: anytype) void {
-        self.log().print("{f} " ++ fmt ++ "\n", .{cyan("›")} ++ args) catch {};
     }
 
     pub fn hint(self: Ui, comptime fmt: []const u8, args: anytype) void {
