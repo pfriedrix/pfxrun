@@ -15,7 +15,9 @@ pfxrun: slot 1: xcodebuild exited 0 after 22.2s
 
 `pfxrun sim` then gets the app onto its own iOS simulator and launches it: a simulator per branch, cloned from a slimmed template, with the released app or one built in a slot, and the privacy answers and preferences a caller asks for.
 
-A single small binary with no runtime, for macOS. It shells out to `git` and `du`, and `pfxrun sim` to `xcrun`, `gh`, `tar`, `plutil` and `sqlite3`; everything else is the Zig standard library.
+`pfxrun prepare` and `pfxrun forget` look after a worktree's Xcode state at both ends of its life: a new worktree gets the main checkout's resolved Swift packages as an APFS clone, and a worktree on its way out takes its DerivedData and its branch's simulators with it.
+
+A single small binary with no runtime, for macOS. It shells out to `git` and `du`, `pfxrun sim` to `xcrun`, `gh`, `tar`, `plutil` and `sqlite3`, and `pfxrun prepare` and `forget` to `defaults`, `plutil` and `xcrun`; everything else is the Zig standard library.
 
 ## Install
 
@@ -53,6 +55,9 @@ pfxrun slots [--json]
 pfxrun slots remove <n>...|--all [--dry-run|-y] [--json]
 pfxrun slots orphans [--json]
 pfxrun slots remove --orphans [<path>...] [--dry-run|-y] [--json]
+pfxrun prepare <worktree> [--json]
+pfxrun forget <worktree> [--branch <name>] [--dry-run|-y] [--json]
+pfxrun forget --orphans [<path>|<udid>...] [--dry-run|-y] [--json]
 pfxrun --help | --version
 ```
 
@@ -108,7 +113,7 @@ pfxrun's own lines start with `pfxrun:` and go to stderr; stdout is the command'
 | `114` | the slot could not be created or taken, or the mirror failed |
 | `115` | the build succeeded but `--products` could not clone its products into the worktree |
 
-`pfxrun slots` and its subcommands exit 0, or 1 with the reason on stderr.
+`pfxrun slots`, `pfxrun prepare` and `pfxrun forget` exit 0, or 1 with the reason on stderr.
 
 ### `pfxrun slots`
 
@@ -248,7 +253,7 @@ A config that does not fit is refused before any command runs, with every key th
 | `--instance B` with `--build` | `Acme live feature-acme-12 B` |
 | the template | `Acme live: template` |
 
-A run with `--build` also deletes the simulators of branches that are gone: a shut-down simulator named after a branch no longer in `git for-each-ref refs/heads`, or that branch's `--instance` one. It never deletes a booted simulator, the app's own, an instance without a branch or the template, and when git lists no branch it deletes nothing. `--udid` and `--instance` together are refused.
+A run with `--build` records `simulator.name` under the repository's main checkout (the same record from the checkout and from every worktree of it), which is how [`pfxrun forget`](#pfxrun-forget) later tells this repository's simulators from any other's. It also deletes the simulators of branches that are gone: a shut-down simulator named after a branch no longer in `git for-each-ref refs/heads`, or that branch's `--instance` one. It never deletes a booted simulator, the app's own, an instance without a branch or the template, and when git lists no branch it deletes nothing. `--udid` and `--instance` together are refused.
 
 **The template.** A simulator made once, on the runtime and device type a run picks, booted once to disable `disabled_services` and shut down; every new simulator is a clone of it, so it boots with the services already off. A template on another runtime or device type, or whose services no longer match the config, is deleted and made again. Runs that need it take `simulator-template.lock` in the cache, so two of them never make it twice.
 
@@ -260,6 +265,7 @@ A run with `--build` also deletes the simulators of branches that are gone: a sh
 | `simulator-template.lock` | held while a run looks for, makes or clones the template |
 | `products-<hash>.lock` | one per `derived_data` folder, held from the build until its app is installed, so no other run rebuilds it under the install |
 | `<udid>.preferences.plist` | the preferences being imported; deleted right after |
+| `simulators/<repo>-<hash>.json` | `{"main", "name"}`: a `simulator.name` a `--build` run used in the repository whose main checkout is `main`, one file per pair (`<hash>` is the first 8 hex digits of the SHA-256 of the name); what `pfxrun forget` reads |
 
 A run that waits for a lock, a build slot or a build permit says so: a `pfxrun:` line, or a `wait_*` step in `--events`.
 
@@ -313,9 +319,104 @@ Steps: `simulator`, `wait_template`, `template`, `template_shutdown`, `clone`, `
 
 **What stays with the caller.** Which preferences the app needs and their values, which privacy answers (a caller that wants a clean slate passes the `reset`s itself), the launch environment, build settings, and anything that waits for the app to be ready: `pfxrun sim` returns once `simctl launch` does. It also does not pick ports or summarise the app's state.
 
+### `pfxrun prepare`
+
+Gets a new worktree ready for Xcode and `xcodebuild`, so neither resolves its Swift packages again. Run it once the worktree exists; running it again changes nothing.
+
+```
+$ pfxrun prepare /Users/me/src/app.worktrees/fix-login
+✓ Copied Xcode's workspace settings from the main checkout
+✓ Seeded Swift packages for Xcode and xcodebuild from the main checkout — an APFS clone, nothing to download
+```
+
+1. **Settings.** When the main checkout keeps its DerivedData workspace-relative (Xcode → Settings → Locations → Relative), that setting (`xcuserdata/<user>.xcuserdatad/WorkspaceSettings.xcsettings`) is copied into the worktree, so the worktree builds inside itself too. A worktree that already has its own settings keeps them, and any other setting is not copied: the worktree then builds in Xcode's DerivedData root.
+2. **Donor.** The resolved packages come from a checkout of the same repository that has them, the main checkout first; a slot's checkout is never one. With none, prepare says so and does nothing else.
+3. **Seed.** The donor's `SourcePackages` is cloned (APFS `clonefile`) into the folder Xcode will use for the worktree, `<DerivedData root>/<name>-<hash>` named the way Xcode names it, or `<relative root>/<name>` for a workspace-relative one, and the paths in its `workspace-state.json` are rewritten to the worktree's. When the relative root lies inside the worktree, `xcodebuild`'s own `<root>/SourcePackages` is seeded too. A folder that already holds packages is left as it is (`exists`).
+
+A worktree without an Xcode project or workspace, or with only a `Package.swift`, is left alone. A seed that fails is a warning, never a failure: Xcode then resolves the packages itself.
+
+`--json` prints:
+
+```json
+{
+  "worktree": "/Users/me/src/app.worktrees/fix-login",
+  "workspace": "/Users/me/src/app.worktrees/fix-login/Acme.xcodeproj",
+  "settings": { "outcome": "copied", "error": null },
+  "donor": { "checkout": "/Users/me/src/app", "main": true, "path": "/Users/me/src/app/DerivedData/Acme" },
+  "xcode": { "path": "/Users/me/src/app.worktrees/fix-login/DerivedData/Acme/SourcePackages", "from": "/Users/me/src/app/DerivedData/Acme/SourcePackages", "outcome": "seeded", "error": null },
+  "xcodebuild": { "path": "/Users/me/src/app.worktrees/fix-login/DerivedData/SourcePackages", "from": "/Users/me/src/app/DerivedData/SourcePackages", "outcome": "seeded", "error": null }
+}
+```
+
+- `workspace` is the project or workspace found (up to 4 folders deep, a workspace before a project beside it), or `null` when there is none and nothing else was done.
+- `settings.outcome` is `copied`, `present` (the worktree has its own), `absent` (the main checkout has none), `not_relative` (they do not keep DerivedData workspace-relative) or `failed`; `settings` is `null` for the main checkout or without a user name.
+- `donor` is `null` when no checkout has resolved packages; `main` says whether it is the main checkout.
+- `xcode` and `xcodebuild` are `null` when not attempted; `outcome` is `seeded`, `exists` or `failed`, with `error` naming why.
+
+Refusals: `target_missing` (no worktree named), `target_not_found` (not a folder), `not_a_repository`.
+
+### `pfxrun forget`
+
+Removes the build state that belongs to one worktree: its DerivedData and the simulators `pfxrun sim --build` made for its branch. Run it when the worktree goes, before or after its folder does.
+
+```
+$ pfxrun forget /Users/me/src/app.worktrees/fix-login --dry-run
+3.1 GB  DerivedData  Acme-fpcqhebjbecxvegaxbcqemnobqph  ~/src/app.worktrees/fix-login/Acme.xcodeproj
+1.2 GB  DerivedData  DerivedData  ~/src/app.worktrees/fix-login/Acme.xcodeproj
+ 96 MB  simulator    Acme live fix-login  (Shutdown)
+4.4 GB in the worktree's build data and simulators would go.
+Nothing removed — re-run with --yes to remove it.
+```
+
+- **DerivedData.** Every folder in Xcode's DerivedData root whose `info.plist` names a workspace inside the worktree (`standard`), and the workspace-relative DerivedData the worktree's settings keep inside it (`workspace_relative`). A folder of another worktree nested inside this one stays.
+- **Simulators.** Those named after the worktree's branch with a `simulator.name` recorded for its repository: the branch's own and its `--instance` ones. A booted one is shut down first. The app's own simulator, instances without a branch, the template and every other branch's are never touched. With no record for the repository, forget touches no simulator; when two branches name the same simulator (`fix/login` and `fix-login`), neither's is touched.
+- **The branch** is the worktree's own. Once its folder is gone, pass `--branch <name>` and run forget from inside the repository; without `--branch`, only DerivedData goes.
+- The main checkout is refused (`main_checkout`): its build data is what new worktrees are seeded from.
+
+Nothing goes without `--yes`; `--dry-run` says what would. `--json` prints:
+
+```json
+{
+  "dry_run": false,
+  "worktree": "/Users/me/src/app.worktrees/fix-login",
+  "repository": "/Users/me/src/app",
+  "branch": "fix/login",
+  "simulator_names": ["Acme live"],
+  "derived_data": [
+    { "kind": "standard", "name": "Acme-fpcqhebjbecxvegaxbcqemnobqph", "path": "/Users/me/Library/Developer/Xcode/DerivedData/Acme-fpcqhebjbecxvegaxbcqemnobqph", "workspace": "/Users/me/src/app.worktrees/fix-login/Acme.xcodeproj", "bytes": 3328599654, "outcome": "deleted", "error": null }
+  ],
+  "simulators": [
+    { "name": "Acme live fix-login", "udid": "A1B2C3D4-0000-1111-2222-333344445555", "state": "Shutdown", "path": "/Users/me/Library/Developer/CoreSimulator/Devices/A1B2C3D4-0000-1111-2222-333344445555", "repository": "/Users/me/src/app", "branch": "fix-login", "instance": null, "bytes": 100663296, "outcome": "deleted", "error": null }
+  ],
+  "total_bytes": 3429262950,
+  "reclaimed_bytes": 3429262950
+}
+```
+
+- `repository` is the main checkout, or `null` outside one; `branch` is `null` when there is none (a detached HEAD, a gone folder without `--branch`); `simulator_names` the names recorded for the repository, `null` without one.
+- `simulators` is `null` when simctl could not list them (and none was touched). A simulator's `branch` is the branch as its name spells it (`/` as `-`), `instance` its `--instance` label or `null`, `path` its device folder.
+- `outcome` is `would_delete`, `deleted` or `failed`, with `error` naming why (simctl's last line, `RefusingToDelete`); `reclaimed_bytes` counts only what went.
+
+### Orphaned build data
+
+What a worktree left behind when it went without `pfxrun forget`. Like `pfxrun slots orphans`, this works from any folder, across every repository:
+
+```
+$ pfxrun forget --orphans --dry-run
+6.2 GB  DerivedData  Acme-ekefurhpzfvpsvgfcufnacleajiu  ~/src/app.worktrees/old-thing/Acme.xcworkspace
+ 88 MB  simulator    Acme live old-thing  (Shutdown)
+6.3 GB in build data and simulators nothing uses any more would go.
+Nothing removed — re-run with --yes to remove it.
+```
+
+- A DerivedData folder in Xcode's root is an orphan when the workspace its `info.plist` names is definitely gone; one pfxrun cannot look at (a permission error, an unmounted volume) does not count.
+- A simulator is an orphan when it is shut down, carries a recorded `simulator.name` with a branch after it, and no recording repository has that branch any more (or the repository itself is gone). When pfxrun cannot read a recording repository's branches, it takes none of that name's simulators.
+- Naming DerivedData folders by path, or simulators by UDID or device folder, removes only those (`pfxrun forget --orphans A1B2C3D4-0000-1111-2222-333344445555 --yes`); a name the scan did not find as an orphan is refused (`target_not_found`) with the real orphans as choices.
+- `--json` prints `{"dry_run", "derived_data_root", "scanned": {"derived_data", "simulators"}, "simulator_names", "derived_data": […], "simulators": […], "total_bytes", "reclaimed_bytes"}`, with the items shaped as above and biggest first. `scanned` counts the folders and simulators looked at (`simulators` is `null` when simctl could not list them, and `0` with no recorded name); a simulator's `repository` is `null` when several repositories recorded its name.
+
 ### JSON and refusals
 
-Under `--json` stdout carries only the JSON, and pfxrun's other lines go to stderr. Every key is always present, with `null` for what is absent. A refusal prints `{"error": {"code", "message", "choices"}}` on stdout and exits 1; `choices` is `null` or `{"flag", "options": [{"value", "label"}…]}`, the values a caller can re-run with. Codes: `not_a_repository`, `confirmation_required`, `target_missing`, `slot_not_found`, `target_not_found`. `pfxrun sim` prints the same shape but exits with its own codes ([above](#pfxrun-sim)).
+Under `--json` stdout carries only the JSON, and pfxrun's other lines go to stderr. Every key is always present, with `null` for what is absent. A refusal prints `{"error": {"code", "message", "choices"}}` on stdout and exits 1; `choices` is `null` or `{"flag", "options": [{"value", "label"}…]}`, the values a caller can re-run with. Codes: `not_a_repository`, `confirmation_required`, `target_missing`, `slot_not_found`, `target_not_found`, `main_checkout`. `pfxrun sim` prints the same shape but exits with its own codes ([above](#pfxrun-sim)).
 
 ## Where the slots live
 
@@ -340,6 +441,7 @@ Environment:
 | Variable | Effect |
 |---|---|
 | `PFXRUN_SLOTS` | the slot root, instead of `~/Library/Developer/pfxrun/slots` |
+| `PFXRUN_DERIVED_DATA` | Xcode's DerivedData root for `prepare` and `forget`, instead of Xcode's own setting (`defaults read com.apple.dt.Xcode IDECustomDerivedDataLocation`) or `~/Library/Developer/Xcode/DerivedData` |
 | `PFXRUN_SLOT_DERIVED_DATA` | set by pfxrun for the command it runs in a slot; a `pfxrun build` that sees it runs in place |
 | `NO_COLOR` | no colour in pfxrun's own lines |
 
@@ -349,11 +451,15 @@ Environment:
 src/
   main.zig          usage text, argument parsing, dispatch
   app.zig           the context every command takes: allocator, io, environment, ui
-  commands/         one file per subcommand: build.zig, sim.zig, slots.zig
+  commands/         one file per subcommand: build.zig, forget.zig, prepare.zig,
+                    sim.zig, slots.zig
   slot/             the build slots: acquire, args, env, home, lock, orphans,
                     output, products, state, sync
   sim/              the simulator run: config, defaults, devices, json, names,
-                    plist, report, services
+                    plist, record, report, services
+  xcode/            a worktree's Xcode state: derived (DerivedData folders),
+                    packages (the seed), plist, settings (workspace settings),
+                    workspace (finding the project)
   config.zig        ~/.config/pfxrun/config.json
   disk.zig exec.zig git.zig refusal.zig ui.zig
 ```
