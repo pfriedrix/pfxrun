@@ -34,6 +34,15 @@ const usage =
     \\    --dry-run              say which would go
     \\    -y, --yes              go ahead — without it (or --dry-run) nothing is removed
     \\    --json                 print what was (or would be) removed
+    \\  slots orphans            The slots of repositories whose checkout no longer exists,
+    \\                           from anywhere: folder, checkout and size, biggest first
+    \\    --json                 print them instead of a table
+    \\  slots remove --orphans [<path>...]
+    \\                           Remove those slots — all of them, or only the folders
+    \\                           named; a slot a build still holds is left alone
+    \\    --dry-run              say which would go
+    \\    -y, --yes              go ahead — without it (or --dry-run) nothing is removed
+    \\    --json                 print what was (or would be) removed
     \\
     \\  -h, --help               show this help
     \\  -V, --version            show version
@@ -111,10 +120,13 @@ fn slotsCommand(app: app_mod.App, args: []const []const u8) !void {
 
 fn slotsOpts(gpa: std.mem.Allocator, args: []const []const u8) !slots_cmd.Opts {
     var opts: slots_cmd.Opts = .{};
-    var numbers: std.ArrayList(u32) = .empty;
+    var words: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     if (args.len > 0 and eq(args[0], "remove")) {
         opts.remove = true;
+        i = 1;
+    } else if (args.len > 0 and eq(args[0], "orphans")) {
+        opts.orphans = true;
         i = 1;
     }
     while (i < args.len) : (i += 1) {
@@ -123,14 +135,23 @@ fn slotsOpts(gpa: std.mem.Allocator, args: []const []const u8) !slots_cmd.Opts {
             opts.json = true;
         } else if (opts.remove and eq(arg, "--all")) {
             opts.all = true;
+        } else if (opts.remove and eq(arg, "--orphans")) {
+            opts.orphans = true;
         } else if (opts.remove and (eq(arg, "--yes") or eq(arg, "-y"))) {
             opts.yes = true;
         } else if (opts.remove and eq(arg, "--dry-run")) {
             opts.dry_run = true;
         } else if (opts.remove and !std.mem.startsWith(u8, arg, "-")) {
-            try numbers.append(gpa, std.fmt.parseInt(u32, arg, 10) catch return error.UnknownOption);
+            try words.append(gpa, arg);
         } else return error.UnknownOption;
     }
+    if (opts.remove and opts.orphans) {
+        if (opts.all) return error.ConflictingTargets;
+        opts.paths = words.items;
+        return opts;
+    }
+    var numbers: std.ArrayList(u32) = .empty;
+    for (words.items) |word| try numbers.append(gpa, std.fmt.parseInt(u32, word, 10) catch return error.UnknownOption);
     opts.numbers = numbers.items;
     return opts;
 }
@@ -216,6 +237,24 @@ test "slots remove takes slot numbers or --all, and nothing else lands in the li
     } else |_| {}
 }
 
+test "orphans are listed with `slots orphans` and removed with `slots remove --orphans`, by folder path" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const listed = try slotsOpts(arena, &.{ "orphans", "--json" });
+    try std.testing.expect(listed.orphans and !listed.remove and listed.json);
+
+    const named = try slotsOpts(arena, &.{ "remove", "--orphans", "/r/App-1234abcd", "--yes" });
+    try std.testing.expect(named.remove and named.orphans and named.yes);
+    try std.testing.expectEqual(@as(usize, 1), named.paths.len);
+    try std.testing.expectEqualStrings("/r/App-1234abcd", named.paths[0]);
+    try std.testing.expectEqual(@as(usize, 0), named.numbers.len);
+
+    try std.testing.expectError(error.ConflictingTargets, slotsOpts(arena, &.{ "remove", "--orphans", "--all" }));
+    try std.testing.expectError(error.UnknownOption, slotsOpts(arena, &.{ "orphans", "--yes" }));
+}
+
 test "the version is a plain semantic version" {
     var parts = std.mem.splitScalar(u8, version, '.');
     var count: usize = 0;
@@ -238,6 +277,7 @@ test {
     _ = @import("slot/env.zig");
     _ = @import("slot/home.zig");
     _ = @import("slot/lock.zig");
+    _ = @import("slot/orphans.zig");
     _ = @import("slot/output.zig");
     _ = @import("slot/products.zig");
     _ = @import("slot/state.zig");
@@ -249,6 +289,7 @@ fn describe(err: anyerror) []const u8 {
         error.UnknownCommand => "Unknown command. Run `pfxrun --help`.",
         error.UnknownOption => "Unknown option. Run `pfxrun --help`.",
         error.NoHomeDirectory => "HOME is not set.",
+        error.ConflictingTargets => "`pfxrun slots remove` takes slot numbers, --all or --orphans — one of them.",
         else => @errorName(err),
     };
 }
