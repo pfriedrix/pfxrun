@@ -151,6 +151,38 @@ Do not "simplify" `build.zig`'s separate `test_mod`: reusing the executable's mo
   or with `": "` after it (the app's own, an instance without a branch, the template), belongs
   to no branch, and the longest matching base wins: with `Acme` and `Acme live` both recorded,
   `Acme live fix-login` is `Acme live`'s, not branch `live` of `Acme`. Loosening it puts the template or another app's simulators within reach.
+- **A seeded `workspace-state.json` is rewritten through a JSON parse, never by string
+  replacement.** A layout that nests worktrees inside the main checkout (`<main>/.worktrees/…`)
+  makes the donor root a prefix of the target root, so a replace of `"/x/App/` by
+  `"/x/App/.worktrees/fix-login/` leaves output that still contains the donor prefix, and a
+  second pass rewrites it twice. `packages.rewriteValue` touches each string once, by prefix with
+  a `/` boundary (`/x/AppOther` is not `/x/App`), and by the *longest* matching prefix rather
+  than the first move listed: a workspace-relative donor's `SourcePackages` lies inside the donor
+  checkout, so trying the checkout first sends a package path from Xcode's folder to the
+  worktree's Xcode folder instead of the root's `SourcePackages`. Measured against a real Xcode:
+  the re-serialised file (other whitespace, same values) resolves with no package file changed.
+  The DerivedData folder name is `stem-` plus Xcode's MD5-based hash of the workspace path;
+  `packages.folderName` was checked against folders Xcode made itself before its fixtures were
+  computed. A wrong hash fails silently: the seed lands in a folder Xcode never opens.
+- **A workspace-relative DerivedData setting names the root, not the folder.** With
+  `DerivedDataLocationStyle` `WorkspaceRelativePath` in
+  `xcuserdata/<user>.xcuserdatad/WorkspaceSettings.xcsettings`, Xcode builds into
+  `<directory holding the project>/<DerivedDataCustomLocation>/<workspace name>`, with no hash,
+  and keeps its module and compilation caches in the root beside that folder;
+  `xcodebuild -derivedDataPath <root>` builds into the root itself. `packages.place` therefore
+  seeds the subfolder: seeding the root compiles, passes a test written against the root, and
+  Xcode resolves every package again. The root's own `SourcePackages` is xcodebuild's, and
+  `packages.seedRoot` seeds it as a second copy only when the root lies strictly inside the
+  worktree, from the donor's root when it holds packages (`rootDonor`) and its Xcode folder
+  otherwise. Xcode's folder's `info.plist` holds a *relative* `WorkspacePath`
+  (`../../Acme.xcodeproj`), which `derived.list` would read against the process's cwd; it scans
+  only Xcode's shared root, where every path is absolute, so do not point it at a
+  workspace-relative root without resolving the path against the folder. `settings.inherit`
+  copies the main checkout's file only when it reads as `.relative`: an `AbsolutePath` reads as
+  `.standard` like no file at all, yet in the worktree it sends Xcode to a folder under that path
+  that neither the seed nor `forget` ever finds. The settings file is found through `USER` from
+  `app.environ`; a test that leaves `USER` unset reads none, which keeps the person's own Xcode
+  settings out of every other test.
 - **DerivedData orphans need a definitely gone workspace.** `disk.gone` is true only for
   `FileNotFound`/`NotDir`; a permission error or an unmounted volume keeps the folder.
 - **`sim` runs `build` in-process.** It passes `build.Opts.log` (the command's output goes to
