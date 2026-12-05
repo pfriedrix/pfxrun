@@ -3,6 +3,7 @@ const Io = std.Io;
 
 const app_mod = @import("app.zig");
 const build_cmd = @import("commands/build.zig");
+const forget_cmd = @import("commands/forget.zig");
 const prepare_cmd = @import("commands/prepare.zig");
 const sim_cmd = @import("commands/sim.zig");
 const slots_cmd = @import("commands/slots.zig");
@@ -72,6 +73,20 @@ const usage =
     \\                           Xcode and xcodebuild resolve nothing again. Safe to run
     \\                           twice; a missing donor is a note, not a failure
     \\    --json                 print what was done instead of lines
+    \\  forget <worktree>        Remove the build state that belongs to a worktree: its
+    \\                           DerivedData, in Xcode's root and inside it, and the
+    \\                           simulators `pfxrun sim --build` made for its branch
+    \\    --branch <name>        the worktree's branch, when its folder is already gone
+    \\    --dry-run              say what would go
+    \\    -y, --yes              go ahead — without it (or --dry-run) nothing is removed
+    \\    --json                 print what was (or would be) removed
+    \\  forget --orphans [<path>|<udid>...]
+    \\                           Remove the DerivedData of workspaces that no longer
+    \\                           exist and the shut-down simulators of branches that are
+    \\                           gone — all of them, or only the ones named
+    \\    --dry-run              say what would go
+    \\    -y, --yes              go ahead — without it (or --dry-run) nothing is removed
+    \\    --json                 print what was (or would be) removed
     \\
     \\  -h, --help               show this help
     \\  -V, --version            show version
@@ -142,6 +157,7 @@ fn dispatch(app: app_mod.App, args: []const []const u8) !void {
     }
     if (eq(first, "slots")) return slotsCommand(app, args[1..]);
     if (eq(first, "prepare")) return prepare_cmd.run(app, try prepareOpts(args[1..]));
+    if (eq(first, "forget")) return forget_cmd.run(app, try forgetOpts(app.gpa, args[1..]));
     if (std.mem.startsWith(u8, first, "-")) return error.UnknownOption;
     return error.UnknownCommand;
 }
@@ -199,6 +215,38 @@ fn prepareOpts(args: []const []const u8) !prepare_cmd.Opts {
             return error.OneWorktree;
         } else return error.UnknownOption;
     }
+    return opts;
+}
+
+fn forgetOpts(gpa: std.mem.Allocator, args: []const []const u8) !forget_cmd.Opts {
+    var opts: forget_cmd.Opts = .{};
+    var words: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (eq(arg, "--json")) {
+            opts.json = true;
+        } else if (eq(arg, "--orphans")) {
+            opts.orphans = true;
+        } else if (eq(arg, "--yes") or eq(arg, "-y")) {
+            opts.yes = true;
+        } else if (eq(arg, "--dry-run")) {
+            opts.dry_run = true;
+        } else if (eq(arg, "--branch")) {
+            if (i + 1 >= args.len or std.mem.startsWith(u8, args[i + 1], "-")) return error.MissingBranch;
+            i += 1;
+            opts.branch = args[i];
+        } else if (!std.mem.startsWith(u8, arg, "-")) {
+            try words.append(gpa, arg);
+        } else return error.UnknownOption;
+    }
+    if (opts.orphans) {
+        if (opts.branch != null) return error.ConflictingForget;
+        opts.paths = words.items;
+        return opts;
+    }
+    if (words.items.len != 1) return error.ConflictingForget;
+    opts.worktree = words.items[0];
     return opts;
 }
 
@@ -413,6 +461,29 @@ test "prepare takes one worktree and nothing else" {
     try std.testing.expectError(error.UnknownOption, prepareOpts(&.{ "/w/a", "--yes" }));
 }
 
+test "forget takes one worktree, with its branch when it is gone, or --orphans with the folders and simulators it names" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const one = try forgetOpts(arena, &.{ "/w/fix-login", "--branch", "fix/login", "--dry-run", "--json" });
+    try std.testing.expectEqualStrings("/w/fix-login", one.worktree.?);
+    try std.testing.expectEqualStrings("fix/login", one.branch.?);
+    try std.testing.expect(one.dry_run and one.json and !one.orphans and !one.yes);
+
+    const orphans = try forgetOpts(arena, &.{ "--orphans", "/dd/Acme-abc", "A1B2C3D4-0000-1111-2222-333344445555", "-y" });
+    try std.testing.expect(orphans.orphans and orphans.yes and orphans.worktree == null);
+    try std.testing.expectEqual(@as(usize, 2), orphans.paths.len);
+
+    try std.testing.expectError(error.MissingBranch, forgetOpts(arena, &.{ "/w/a", "--branch" }));
+    try std.testing.expectError(error.ConflictingForget, forgetOpts(arena, &.{ "--orphans", "--branch", "x" }));
+    if (forgetOpts(arena, &.{ "/w/a", "/w/b", "--yes" })) |_| {
+        std.debug.print("two worktrees were taken by forget, which would forget the second under the first one's branch\n", .{});
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    try std.testing.expectError(error.ConflictingForget, forgetOpts(arena, &.{"--yes"}));
+}
+
 test "the version is a plain semantic version" {
     var parts = std.mem.splitScalar(u8, version, '.');
     var count: usize = 0;
@@ -429,6 +500,7 @@ test {
     _ = @import("refusal.zig");
     _ = @import("ui.zig");
     _ = @import("commands/build.zig");
+    _ = @import("commands/forget.zig");
     _ = @import("commands/prepare.zig");
     _ = @import("commands/sim.zig");
     _ = @import("commands/slots.zig");
@@ -465,6 +537,8 @@ fn describe(err: anyerror) []const u8 {
         error.NoHomeDirectory => "HOME is not set.",
         error.ConflictingTargets => "`pfxrun slots remove` takes slot numbers, --all or --orphans — one of them.",
         error.OneWorktree => "`pfxrun prepare` takes one worktree.",
+        error.MissingBranch => "--branch needs the branch's name: `pfxrun forget <worktree> --branch <name>`.",
+        error.ConflictingForget => "`pfxrun forget` takes one worktree (with --branch when it is gone), or --orphans with the folders or simulators to remove.",
         else => @errorName(err),
     };
 }

@@ -10,6 +10,8 @@ pub const Device = struct {
     available: bool,
     shut_down: bool = false,
     device_type: []const u8 = "",
+    state: []const u8 = "",
+    data_path: []const u8 = "",
 };
 
 pub const Choice = struct {
@@ -60,13 +62,16 @@ pub fn parseDevices(arena: Allocator, listed: []const u8) DevicesError![]const D
         if (entry.value != .array) return error.Unreadable;
         for (entry.value.array.items) |item| {
             if (item != .object) return error.Unreadable;
+            const state = (try optionalString(item.object, "state")) orelse "";
             try out.append(arena, .{
                 .udid = try required(item.object, "udid"),
                 .name = try required(item.object, "name"),
                 .runtime = entry.key,
                 .available = (try optionalBool(item.object, "isAvailable")) orelse false,
-                .shut_down = std.mem.eql(u8, (try optionalString(item.object, "state")) orelse "", "Shutdown"),
+                .shut_down = std.mem.eql(u8, state, "Shutdown"),
                 .device_type = (try optionalString(item.object, "deviceTypeIdentifier")) orelse "",
+                .state = state,
+                .data_path = (try optionalString(item.object, "dataPath")) orelse "",
             });
         }
     }
@@ -208,7 +213,7 @@ test "simctl's device list gives every device with its runtime, type, state and 
 
     const text =
         \\{"devices":{
-        \\"com.apple.CoreSimulator.SimRuntime.iOS-27-2":[{"udid":"AAAA","name":"Acme live","state":"Shutdown","isAvailable":true,"deviceTypeIdentifier":"dt.18"},{"udid":"BBBB","name":"iPhone 18 Pro","state":"Booted","isAvailable":false},{"udid":"DDDD","name":"Acme live b","state":"Shutting Down","isAvailable":true}],
+        \\"com.apple.CoreSimulator.SimRuntime.iOS-27-2":[{"udid":"AAAA","name":"Acme live","state":"Shutdown","isAvailable":true,"deviceTypeIdentifier":"dt.18","dataPath":"/Users/me/Library/Developer/CoreSimulator/Devices/AAAA/data"},{"udid":"BBBB","name":"iPhone 18 Pro","state":"Booted","isAvailable":false},{"udid":"DDDD","name":"Acme live b","state":"Shutting Down","isAvailable":true}],
         \\"com.apple.CoreSimulator.SimRuntime.iOS-26-5":[{"udid":"CCCC","name":"Acme live"}]
         \\}}
     ;
@@ -219,10 +224,13 @@ test "simctl's device list gives every device with its runtime, type, state and 
             try std.testing.expectEqualStrings("Acme live", device.name);
             try std.testing.expectEqualStrings("com.apple.CoreSimulator.SimRuntime.iOS-27-2", device.runtime);
             try std.testing.expectEqualStrings("dt.18", device.device_type);
+            try std.testing.expectEqualStrings("Shutdown", device.state);
+            try std.testing.expectEqualStrings("/Users/me/Library/Developer/CoreSimulator/Devices/AAAA/data", device.data_path);
             try std.testing.expect(device.available and device.shut_down);
         } else if (std.mem.eql(u8, device.udid, "CCCC")) {
             try std.testing.expectEqualStrings("com.apple.CoreSimulator.SimRuntime.iOS-26-5", device.runtime);
             try std.testing.expectEqualStrings("", device.device_type);
+            try std.testing.expectEqualStrings("", device.data_path);
             try std.testing.expect(!device.available and !device.shut_down);
         } else {
             if (device.shut_down) {
