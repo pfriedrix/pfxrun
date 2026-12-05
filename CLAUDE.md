@@ -4,7 +4,8 @@ Working notes for an agent editing this repo. `README.md` is the user-facing man
 each command does and why it behaves that way lives there, and is not repeated here.
 
 `pfxrun` is a single Zig binary, macOS only, pinned to **Zig 0.17.1**. It shells out to `git`
-and `du`; everything else is the Zig standard library and libc (`clonefile`, `flock`).
+and `du`, and `sim` to `xcrun`, `gh`, `tar`, `plutil` and `sqlite3`; everything else is the Zig
+standard library and libc (`clonefile`, `flock`).
 
 **This repository is public.** Test fixtures, README examples, commit messages and PR bodies use
 invented data only — `/Users/me/src/app`, `Acme.xcodeproj`, scheme `App`, generic English names.
@@ -46,7 +47,9 @@ scratch folder.
 `src/` holds the units — one concern per file (`git.zig`, `disk.zig`, `exec.zig`,
 `refusal.zig`, `ui.zig`, `config.zig`), and `src/slot/` the units of the build slots
 (`acquire`, `args`, `env`, `home`, `lock`, `orphans`, `output`, `products`, `state`,
-`sync`). `src/commands/` holds one file per subcommand, composing those units.
+`sync`), and `src/sim/` the units of the simulator run (`config`, `defaults`, `devices`, `json`,
+`names`, `plist`, `report`, `services`). `src/commands/` holds one file per subcommand,
+composing those units.
 Shared behavior belongs in a `src/` module with its own tests, not inside a command file.
 
 A subcommand is wired in three places, and a change to its flags usually touches all three:
@@ -57,8 +60,8 @@ A subcommand is wired in three places, and a change to its flags usually touches
 3. `Opts` plus `pub fn run(app, opts)` in `src/commands/<name>.zig`.
 
 `dispatch` in `src/main.zig` maps the first argument to those functions. Every action is
-named explicitly — there is no default command and no magic dispatch. `build` is taken
-before `dispatch`, because it exits with the command's own status rather than 0 or 1.
+named explicitly — there is no default command and no magic dispatch. `build` and `sim` are
+taken before `dispatch`, because they exit with their own codes rather than 0 or 1.
 
 `app.App` (`src/app.zig`) is the context every command takes by value: `gpa`, `io`,
 `environ`, `ui`. There are no globals and nothing reads the environment directly — go
@@ -90,7 +93,10 @@ Conventions inside a test:
   `HOME` to a temp folder and `PFXRUN_SLOTS` to one inside it.
 - A command is tested through its `run` with an `App` whose `ui` writes into fixed buffers
   (`Bench` in `commands/build.zig` and `commands/slots.zig`); a fake `xcodebuild` is a shell
-  script on disk.
+  script on disk. `sim` is tested the same way through `Fake` in `commands/sim.zig`: every tool
+  it runs is a script in the test's folder (`Opts.tools`) that logs its call to `calls.log`,
+  and a test asserts on that log. Its `--build` tests make a real git checkout and build in a
+  real slot under the test's `PFXRUN_SLOTS`, with a fake `xcodebuild`.
 - Failure messages carry what a wrong answer costs, not just the mismatch.
 
 Do not "simplify" `build.zig`'s separate `test_mod`: reusing the executable's module makes
@@ -123,7 +129,17 @@ Do not "simplify" `build.zig`'s separate `test_mod`: reusing the executable's mo
 - **Nothing asks.** No picker and no confirm prompt: a removal refuses with
   `confirmation_required` unless `--dry-run` or `--yes` says which was meant, and a choice
   pfxrun cannot make is a refusal with `choices`.
-- **Exit codes 101–115 are a contract.** Callers that forward to pfxrun tell its own failure
+- **`sim` never touches a simulator it did not pick by name.** Its cleanup deletes only shut-down
+  simulators named after the config's base name and a branch git no longer lists, and nothing
+  when git lists no branch. A change to `sim/names.zig` changes which simulators a caller's
+  existing runs find, and which ones the cleanup deletes: the names are a contract with the
+  simulators already on a machine.
+- **`sim` runs `build` in-process.** It passes `build.Opts.log` (the command's output goes to
+  `<derived_data>/xcodebuild.log`), `watch` (the waits for a slot or a permit become `wait_*`
+  steps) and a `ui.failure` sink (a refusal's reason comes back as text), so none of `build`'s
+  own lines land in `sim`'s JSON or events. `build`'s exit code comes back as `sim`'s when the
+  build refused; a failed `xcodebuild` is `120`.
+- **Exit codes 101–125 are a contract.** Callers that forward to pfxrun tell its own failure
   from the command's by them, so a number keeps its meaning. A new failure gets a new number,
   never a reused one.
 - **A slot's environment is a denylist, and it is the build's cache key.** Xcode hashes the

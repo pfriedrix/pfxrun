@@ -75,6 +75,29 @@ pub const Want = struct {
     holder: lock.Holder,
     slots: u32,
     wait_seconds: u32,
+    watch: ?Watch = null,
+};
+
+pub const Waiting = union(enum) {
+    slot: []const Busy,
+    permit: u32,
+};
+
+pub const Watch = struct {
+    context: *anyopaque,
+    began: *const fn (context: *anyopaque, waiting: Waiting) void,
+    ended: *const fn (context: *anyopaque) void,
+
+    fn begin(self: ?Watch, waiting: Waiting) bool {
+        const watch = self orelse return false;
+        watch.began(watch.context, waiting);
+        return true;
+    }
+
+    fn end(self: ?Watch, told: bool) void {
+        const watch = self orelse return;
+        if (told) watch.ended(watch.context);
+    }
 };
 
 pub fn holders(app: app_mod.App, paths: []const []const u8, numbers: []const u32) ![]Busy {
@@ -113,6 +136,7 @@ pub fn take(app: app_mod.App, g: sync.Git, want: Want) !Outcome {
         for (ranks) |rank| {
             const slot = slots.items[rank.n - 1];
             if (try lock.tryTake(app.gpa, app.io, slot.lock, want.holder)) |held| {
+                Watch.end(want.watch, told);
                 return .{ .taken = .{ .slot = slot, .held = held, .state = seen.items[rank.n - 1].state } };
             }
         }
@@ -125,14 +149,19 @@ pub fn take(app: app_mod.App, g: sync.Git, want: Want) !Outcome {
         }
         const now = app_mod.nowSeconds(app.io);
         const busy = try holders(app, paths.items, numbers.items);
-        if (now - started >= want.wait_seconds) return .{ .busy = busy };
-        if (!told) {
+        if (now - started >= want.wait_seconds) {
+            Watch.end(want.watch, told);
+            return .{ .busy = busy };
+        }
+        if (!told and Watch.begin(want.watch, .{ .slot = busy })) {
+            told = true;
+        } else if (!told) {
             app.ui.info("pfxrun: waiting for a build slot:", .{});
             describe(app, busy, now);
             app.ui.flush();
             told = true;
             last_note = now;
-        } else if (now - last_note >= 60) {
+        } else if (want.watch == null and now - last_note >= 60) {
             app.ui.info("pfxrun: still waiting for a build slot ({d}s)", .{now - started});
             app.ui.flush();
             last_note = now;
@@ -141,7 +170,7 @@ pub fn take(app: app_mod.App, g: sync.Git, want: Want) !Outcome {
     }
 }
 
-pub fn permit(app: app_mod.App, slots_root: []const u8, jobs: u32, holder: lock.Holder, wait_seconds: u32) !?lock.Held {
+pub fn permit(app: app_mod.App, slots_root: []const u8, jobs: u32, holder: lock.Holder, wait_seconds: u32, watch: ?Watch) !?lock.Held {
     const started = app_mod.nowSeconds(app.io);
     var told = false;
     const count = @max(jobs, 1);
@@ -149,11 +178,19 @@ pub fn permit(app: app_mod.App, slots_root: []const u8, jobs: u32, holder: lock.
         var i: u32 = 1;
         while (i <= count) : (i += 1) {
             const path = try home.permit(app.gpa, slots_root, i);
-            if (try lock.tryTake(app.gpa, app.io, path, holder)) |held| return held;
+            if (try lock.tryTake(app.gpa, app.io, path, holder)) |held| {
+                Watch.end(watch, told);
+                return held;
+            }
         }
         const now = app_mod.nowSeconds(app.io);
-        if (now - started >= wait_seconds) return null;
-        if (!told) {
+        if (now - started >= wait_seconds) {
+            Watch.end(watch, told);
+            return null;
+        }
+        if (!told and Watch.begin(watch, .{ .permit = count })) {
+            told = true;
+        } else if (!told) {
             app.ui.info("pfxrun: {d} builds already run on this Mac; waiting for one to finish", .{count});
             app.ui.flush();
             told = true;

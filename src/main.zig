@@ -3,6 +3,7 @@ const Io = std.Io;
 
 const app_mod = @import("app.zig");
 const build_cmd = @import("commands/build.zig");
+const sim_cmd = @import("commands/sim.zig");
 const slots_cmd = @import("commands/slots.zig");
 const ui = @import("ui.zig");
 
@@ -26,6 +27,27 @@ const usage =
     \\                           what was there; <dir> is relative to the worktree
     \\                           root and must be ignored by git. Exits 115 when the
     \\                           clone failed
+    \\  sim --config <file>      Get an app onto an iOS simulator and launch it: pick or
+    \\                           create the app's simulator, take the app from its GitHub
+    \\                           release (or build it in a slot), boot, install, answer
+    \\                           privacy prompts, write preferences, launch. Prints the
+    \\                           simulator's UDID on stdout and progress on stderr.
+    \\                           Exits 116-125 on its own failures (see the README)
+    \\    --build                build the app from its checkout in a build slot instead
+    \\                           of downloading its release
+    \\    --checkout <dir>       the checkout --build builds (default: the one around
+    \\                           the current folder)
+    \\    --build-setting <K=V>  pass K=V to the build's xcodebuild; repeatable
+    \\    --fresh                uninstall the app first, so it starts with no data
+    \\    --instance <label>     run on a simulator of its own, named after <label>
+    \\    --udid <udid>          run on this simulator as it is
+    \\    --defaults <file>      make the app's preferences hold the keys of this JSON
+    \\                           object; a null value means the key is absent
+    \\    --privacy <svc>=<act>  grant, revoke or reset a privacy service for the app;
+    \\                           repeatable; `tracking` answers App Tracking
+    \\    --launch-env <K=V>     set K=V in the app's environment; repeatable
+    \\    --json                 print the result as JSON on stdout
+    \\    --events               print progress as NDJSON events on stderr
     \\  slots                    The repository's build slots: which are busy, who holds
     \\                           them, and what each built last
     \\    --json                 print the slots instead of a table
@@ -75,6 +97,12 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
     if (args.len > 1 and eq(args[1], "build")) {
         const status = buildCommand(app, args[2..]);
+        app.ui.flush();
+        app.ui.err.flush() catch {};
+        std.process.exit(status);
+    }
+    if (args.len > 1 and eq(args[1], "sim")) {
+        const status = simCommand(app, args[2..]);
         app.ui.flush();
         app.ui.err.flush() catch {};
         std.process.exit(status);
@@ -189,6 +217,110 @@ fn buildOpts(args: []const []const u8) BuildArgs {
     return .{ .opts = opts };
 }
 
+fn simCommand(app: app_mod.App, args: []const []const u8) u8 {
+    switch (simOpts(app.gpa, args)) {
+        .opts => |opts| return sim_cmd.run(app, opts),
+        .wrong => |message| {
+            var json = false;
+            var events = false;
+            for (args) |arg| {
+                if (eq(arg, "--json")) json = true;
+                if (eq(arg, "--events")) events = true;
+            }
+            return sim_cmd.refuseArgs(app, .{ .json = json, .events = events }, message);
+        },
+    }
+}
+
+const SimArgs = union(enum) {
+    opts: sim_cmd.Opts,
+    wrong: []const u8,
+};
+
+fn simOpts(gpa: std.mem.Allocator, args: []const []const u8) SimArgs {
+    return simOptsOrFail(gpa, args) catch .{ .wrong = "pfxrun ran out of memory." };
+}
+
+fn simOptsOrFail(gpa: std.mem.Allocator, args: []const []const u8) std.mem.Allocator.Error!SimArgs {
+    var opts: sim_cmd.Opts = .{};
+    var privacy: std.ArrayList(sim_cmd.Privacy) = .empty;
+    var launch_env: std.ArrayList(sim_cmd.Pair) = .empty;
+    var build_settings: std.ArrayList(sim_cmd.Pair) = .empty;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (eq(arg, "--build")) {
+            opts.build = true;
+        } else if (eq(arg, "--fresh")) {
+            opts.fresh = true;
+        } else if (eq(arg, "--json")) {
+            opts.json = true;
+        } else if (eq(arg, "--events")) {
+            opts.events = true;
+        } else if (simValueFlag(arg)) {
+            if (i + 1 >= args.len or std.mem.startsWith(u8, args[i + 1], "--")) {
+                return .{ .wrong = try std.fmt.allocPrint(gpa, "{s} needs a value: `pfxrun sim {s} <{s}>`.", .{ arg, arg, simValueName(arg) }) };
+            }
+            i += 1;
+            const value = args[i];
+            if (eq(arg, "--config")) {
+                opts.config = value;
+            } else if (eq(arg, "--instance")) {
+                opts.instance = value;
+            } else if (eq(arg, "--udid")) {
+                opts.udid = value;
+            } else if (eq(arg, "--checkout")) {
+                opts.checkout = value;
+            } else if (eq(arg, "--defaults")) {
+                opts.defaults = value;
+            } else if (eq(arg, "--privacy")) {
+                const pair = splitPair(value) orelse return .{ .wrong = try std.fmt.allocPrint(gpa, "--privacy {s}: write <service>=grant, <service>=revoke or <service>=reset.", .{value}) };
+                const action = std.meta.stringToEnum(sim_cmd.Action, pair.value) orelse return .{ .wrong = try std.fmt.allocPrint(gpa, "--privacy {s}: the answer is grant, revoke or reset, not \"{s}\".", .{ value, pair.value }) };
+                try privacy.append(gpa, .{ .service = pair.key, .action = action });
+            } else if (eq(arg, "--launch-env")) {
+                const pair = splitPair(value) orelse return .{ .wrong = try std.fmt.allocPrint(gpa, "--launch-env {s}: write KEY=VALUE.", .{value}) };
+                try launch_env.append(gpa, pair);
+            } else {
+                const pair = splitPair(value) orelse return .{ .wrong = try std.fmt.allocPrint(gpa, "--build-setting {s}: write NAME=VALUE.", .{value}) };
+                try build_settings.append(gpa, pair);
+            }
+        } else {
+            return .{ .wrong = try std.fmt.allocPrint(gpa, "pfxrun sim does not take {s}; see `pfxrun --help`.", .{arg}) };
+        }
+    }
+    opts.privacy = privacy.items;
+    opts.launch_env = launch_env.items;
+    opts.build_settings = build_settings.items;
+    return .{ .opts = opts };
+}
+
+const sim_value_flags = [_][2][]const u8{
+    .{ "--config", "file" },
+    .{ "--instance", "label" },
+    .{ "--udid", "udid" },
+    .{ "--checkout", "dir" },
+    .{ "--defaults", "file" },
+    .{ "--privacy", "service>=<grant|revoke|reset" },
+    .{ "--launch-env", "KEY>=<VALUE" },
+    .{ "--build-setting", "NAME>=<VALUE" },
+};
+
+fn simValueFlag(arg: []const u8) bool {
+    for (sim_value_flags) |flag| if (eq(flag[0], arg)) return true;
+    return false;
+}
+
+fn simValueName(arg: []const u8) []const u8 {
+    for (sim_value_flags) |flag| if (eq(flag[0], arg)) return flag[1];
+    return "value";
+}
+
+fn splitPair(text: []const u8) ?sim_cmd.Pair {
+    const at = std.mem.indexOfScalar(u8, text, '=') orelse return null;
+    if (at == 0) return null;
+    return .{ .key = text[0..at], .value = text[at + 1 ..] };
+}
+
 fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
@@ -267,7 +399,16 @@ test {
     _ = @import("refusal.zig");
     _ = @import("ui.zig");
     _ = @import("commands/build.zig");
+    _ = @import("commands/sim.zig");
     _ = @import("commands/slots.zig");
+    _ = @import("sim/config.zig");
+    _ = @import("sim/defaults.zig");
+    _ = @import("sim/devices.zig");
+    _ = @import("sim/json.zig");
+    _ = @import("sim/names.zig");
+    _ = @import("sim/plist.zig");
+    _ = @import("sim/report.zig");
+    _ = @import("sim/services.zig");
     _ = @import("slot/acquire.zig");
     _ = @import("slot/args.zig");
     _ = @import("slot/env.zig");
