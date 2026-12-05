@@ -338,7 +338,11 @@ fn removeOrphans(app: app_mod.App, mode: refusal.Mode, opts: Opts, slots_root: [
             app.ui.warn("Could not remove {s}: {s}", .{ o.name, o.@"error".? });
         } else app.ui.info("Would remove {s} {s}, the slots of {s}", .{ o.name, size, disk.abbreviate(app.gpa, app.environ, o.main) });
     }
-    if (!opts.dry_run) app.ui.success("Reclaimed {f}.", .{ui.bold(try std.fmt.allocPrint(app.gpa, "{f}", .{ui.bytes(reclaimed)}))});
+    if (opts.dry_run) {
+        app.ui.hint("Nothing removed — re-run with --yes, or name the folders to remove only those.", .{});
+        return;
+    }
+    app.ui.success("Reclaimed {f}.", .{ui.bold(try std.fmt.allocPrint(app.gpa, "{f}", .{ui.bytes(reclaimed)}))});
 }
 
 test "the slot list says which slots are busy, who holds them and what each built last" {
