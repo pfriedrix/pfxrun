@@ -265,7 +265,7 @@ A run with `--build` records `simulator.name` under the repository's main checko
 | `simulator-template.lock` | held while a run looks for, makes or clones the template |
 | `products-<hash>.lock` | one per `derived_data` folder, held from the build until its app is installed, so no other run rebuilds it under the install |
 | `<udid>.preferences.plist` | the preferences being imported; deleted right after |
-| `simulators/<repo>-<hash>.json` | `{"main", "name"}`: a `simulator.name` a `--build` run used in the repository whose main checkout is `main`, one file per pair (`<hash>` is the first 8 hex digits of the SHA-256 of the name); what `pfxrun forget` reads |
+| `simulators/<repo>-<hash>.json` | `{"main", "name"}`: a `simulator.name` a `--build` run used in the repository whose main checkout is `main`, one file per pair (`<repo>` is named like the repository's [slot folder](#where-the-slots-live), `<hash>` is the first 8 hex digits of the SHA-256 of the name); what `pfxrun forget` reads |
 
 A run that waits for a lock, a build slot or a build permit says so: a `pfxrun:` line, or a `wait_*` step in `--events`.
 
