@@ -272,6 +272,7 @@ test {
     _ = @import("sim/json.zig");
     _ = @import("sim/names.zig");
     _ = @import("sim/plist.zig");
+    _ = @import("sim/services.zig");
     _ = @import("slot/acquire.zig");
     _ = @import("slot/args.zig");
     _ = @import("slot/env.zig");
