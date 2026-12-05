@@ -3,6 +3,7 @@ const Io = std.Io;
 
 const app_mod = @import("app.zig");
 const build_cmd = @import("commands/build.zig");
+const prepare_cmd = @import("commands/prepare.zig");
 const sim_cmd = @import("commands/sim.zig");
 const slots_cmd = @import("commands/slots.zig");
 const ui = @import("ui.zig");
@@ -65,6 +66,12 @@ const usage =
     \\    --dry-run              say which would go
     \\    -y, --yes              go ahead — without it (or --dry-run) nothing is removed
     \\    --json                 print what was (or would be) removed
+    \\  prepare <worktree>       Get a new worktree ready for Xcode: carry the main
+    \\                           checkout's workspace-relative DerivedData setting into
+    \\                           it and clone its resolved Swift packages in (APFS), so
+    \\                           Xcode and xcodebuild resolve nothing again. Safe to run
+    \\                           twice; a missing donor is a note, not a failure
+    \\    --json                 print what was done instead of lines
     \\
     \\  -h, --help               show this help
     \\  -V, --version            show version
@@ -134,6 +141,7 @@ fn dispatch(app: app_mod.App, args: []const []const u8) !void {
         return;
     }
     if (eq(first, "slots")) return slotsCommand(app, args[1..]);
+    if (eq(first, "prepare")) return prepare_cmd.run(app, try prepareOpts(args[1..]));
     if (std.mem.startsWith(u8, first, "-")) return error.UnknownOption;
     return error.UnknownCommand;
 }
@@ -177,6 +185,20 @@ fn slotsOpts(gpa: std.mem.Allocator, args: []const []const u8) !slots_cmd.Opts {
     var numbers: std.ArrayList(u32) = .empty;
     for (words.items) |word| try numbers.append(gpa, std.fmt.parseInt(u32, word, 10) catch return error.UnknownOption);
     opts.numbers = numbers.items;
+    return opts;
+}
+
+fn prepareOpts(args: []const []const u8) !prepare_cmd.Opts {
+    var opts: prepare_cmd.Opts = .{};
+    for (args) |arg| {
+        if (eq(arg, "--json")) {
+            opts.json = true;
+        } else if (!std.mem.startsWith(u8, arg, "-") and opts.worktree == null) {
+            opts.worktree = arg;
+        } else if (!std.mem.startsWith(u8, arg, "-")) {
+            return error.OneWorktree;
+        } else return error.UnknownOption;
+    }
     return opts;
 }
 
@@ -383,6 +405,14 @@ test "orphans are listed with `slots orphans` and removed with `slots remove --o
     try std.testing.expectError(error.UnknownOption, slotsOpts(arena, &.{ "orphans", "--yes" }));
 }
 
+test "prepare takes one worktree and nothing else" {
+    const prepared = try prepareOpts(&.{ "/w/fix-login", "--json" });
+    try std.testing.expectEqualStrings("/w/fix-login", prepared.worktree.?);
+    try std.testing.expect(prepared.json);
+    try std.testing.expectError(error.OneWorktree, prepareOpts(&.{ "/w/a", "/w/b" }));
+    try std.testing.expectError(error.UnknownOption, prepareOpts(&.{ "/w/a", "--yes" }));
+}
+
 test "the version is a plain semantic version" {
     var parts = std.mem.splitScalar(u8, version, '.');
     var count: usize = 0;
@@ -399,6 +429,7 @@ test {
     _ = @import("refusal.zig");
     _ = @import("ui.zig");
     _ = @import("commands/build.zig");
+    _ = @import("commands/prepare.zig");
     _ = @import("commands/sim.zig");
     _ = @import("commands/slots.zig");
     _ = @import("sim/config.zig");
@@ -420,6 +451,7 @@ test {
     _ = @import("slot/state.zig");
     _ = @import("slot/sync.zig");
     _ = @import("xcode/derived.zig");
+    _ = @import("xcode/packages.zig");
     _ = @import("xcode/plist.zig");
     _ = @import("xcode/settings.zig");
     _ = @import("xcode/workspace.zig");
@@ -431,6 +463,7 @@ fn describe(err: anyerror) []const u8 {
         error.UnknownOption => "Unknown option. Run `pfxrun --help`.",
         error.NoHomeDirectory => "HOME is not set.",
         error.ConflictingTargets => "`pfxrun slots remove` takes slot numbers, --all or --orphans — one of them.",
+        error.OneWorktree => "`pfxrun prepare` takes one worktree.",
         else => @errorName(err),
     };
 }
