@@ -2,6 +2,8 @@ const std = @import("std");
 const Io = std.Io;
 
 const app_mod = @import("app.zig");
+const build_cmd = @import("commands/build.zig");
+const slots_cmd = @import("commands/slots.zig");
 const ui = @import("ui.zig");
 
 const version = "0.1.0";
@@ -9,7 +11,29 @@ const version = "0.1.0";
 const usage =
     \\Usage: pfxrun <command> [options]
     \\
-    \\Runs builds in warm build slots
+    \\Runs builds in warm build slots: folders that never move, one set per repository,
+    \\so Xcode and SwiftPM build incrementally from any worktree
+    \\
+    \\Commands:
+    \\  build -- <command>...    Run a build in one of the repository's warm build slots:
+    \\                           the worktree is mirrored into a folder that never moves,
+    \\                           so Xcode and SwiftPM build incrementally. Output and exit
+    \\                           code are the command's, with paths pointing at your
+    \\                           worktree; pfxrun's own lines go to stderr. Exits 110 when
+    \\                           every slot stayed busy, 114 when the mirror failed
+    \\    --products <dir>       after an xcodebuild that succeeded, clone the slot's
+    \\                           Build/Products into <dir>/Build/Products, replacing
+    \\                           what was there; <dir> is relative to the worktree
+    \\                           root and must be ignored by git. Exits 115 when the
+    \\                           clone failed
+    \\  slots                    The repository's build slots: which are busy, who holds
+    \\                           them, and what each built last
+    \\    --json                 print the slots instead of a table
+    \\  slots remove <n>...|--all
+    \\                           Remove build slots; a busy one is left alone
+    \\    --dry-run              say which would go
+    \\    -y, --yes              go ahead — without it (or --dry-run) nothing is removed
+    \\    --json                 print what was (or would be) removed
     \\
     \\  -h, --help               show this help
     \\  -V, --version            show version
@@ -40,6 +64,16 @@ pub fn main(init: std.process.Init) !void {
     defer app.ui.flush();
 
     const args = try init.minimal.args.toSlice(arena);
+    if (args.len > 1 and eq(args[1], "build")) {
+        var out_stream: Io.File.Writer = .initStreaming(.stdout(), io, &out_buffer);
+        var err_stream: Io.File.Writer = .initStreaming(.stderr(), io, &err_buffer);
+        var streaming = app;
+        streaming.ui.out = &out_stream.interface;
+        streaming.ui.err = &err_stream.interface;
+        const status = buildCommand(streaming, args[2..]);
+        streaming.ui.flush();
+        std.process.exit(status);
+    }
     dispatch(app, args[1..]) catch |err| {
         if (err == error.Failed) {
             app.ui.flush();
@@ -66,12 +100,120 @@ fn dispatch(app: app_mod.App, args: []const []const u8) !void {
         app.ui.info("{s}", .{version});
         return;
     }
+    if (eq(first, "slots")) return slotsCommand(app, args[1..]);
     if (std.mem.startsWith(u8, first, "-")) return error.UnknownOption;
     return error.UnknownCommand;
 }
 
+fn slotsCommand(app: app_mod.App, args: []const []const u8) !void {
+    return slots_cmd.run(app, try slotsOpts(app.gpa, args));
+}
+
+fn slotsOpts(gpa: std.mem.Allocator, args: []const []const u8) !slots_cmd.Opts {
+    var opts: slots_cmd.Opts = .{};
+    var numbers: std.ArrayList(u32) = .empty;
+    var i: usize = 0;
+    if (args.len > 0 and eq(args[0], "remove")) {
+        opts.remove = true;
+        i = 1;
+    }
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (eq(arg, "--json")) {
+            opts.json = true;
+        } else if (opts.remove and eq(arg, "--all")) {
+            opts.all = true;
+        } else if (opts.remove and (eq(arg, "--yes") or eq(arg, "-y"))) {
+            opts.yes = true;
+        } else if (opts.remove and eq(arg, "--dry-run")) {
+            opts.dry_run = true;
+        } else if (opts.remove and !std.mem.startsWith(u8, arg, "-")) {
+            try numbers.append(gpa, std.fmt.parseInt(u32, arg, 10) catch return error.UnknownOption);
+        } else return error.UnknownOption;
+    }
+    opts.numbers = numbers.items;
+    return opts;
+}
+
+fn buildCommand(app: app_mod.App, args: []const []const u8) u8 {
+    switch (buildOpts(args)) {
+        .opts => |opts| return build_cmd.run(app, opts),
+        .wrong => |message| {
+            app.ui.fail("{s}", .{message});
+            return build_cmd.code.usage;
+        },
+    }
+}
+
+const BuildArgs = union(enum) {
+    opts: build_cmd.Opts,
+    wrong: []const u8,
+};
+
+fn buildOpts(args: []const []const u8) BuildArgs {
+    var opts: build_cmd.Opts = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (eq(arg, "--")) {
+            opts.argv = args[i + 1 ..];
+            return .{ .opts = opts };
+        }
+        if (eq(arg, "--products")) {
+            if (i + 1 >= args.len or eq(args[i + 1], "--")) return .{ .wrong = "--products needs a folder: `pfxrun build --products DerivedData -- xcodebuild …`." };
+            i += 1;
+            opts.products = args[i];
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-")) return .{ .wrong = "Put `--` before the command: `pfxrun build -- xcodebuild …`." };
+        opts.argv = args[i..];
+        return .{ .opts = opts };
+    }
+    return .{ .opts = opts };
+}
+
 fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
+}
+
+test "pfxrun build reads --products before the command, and leaves everything after -- to the command" {
+    const with = buildOpts(&.{ "--products", "DerivedData", "--", "xcodebuild", "--products", "build" });
+    try std.testing.expectEqualStrings("DerivedData", with.opts.products.?);
+    try std.testing.expectEqual(@as(usize, 3), with.opts.argv.len);
+    try std.testing.expectEqualStrings("xcodebuild", with.opts.argv[0]);
+
+    const plain = buildOpts(&.{ "--", "xcodebuild", "build" });
+    try std.testing.expect(plain.opts.products == null);
+    try std.testing.expectEqual(@as(usize, 2), plain.opts.argv.len);
+
+    try std.testing.expect(buildOpts(&.{ "--products", "--", "xcodebuild" }) == .wrong);
+    try std.testing.expect(buildOpts(&.{"--products"}) == .wrong);
+    if (buildOpts(&.{ "-scheme", "App", "build" }) != .wrong) {
+        std.debug.print("an xcodebuild flag before -- was read as pfxrun's, so the build would run without its first arguments\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "slots remove takes slot numbers or --all, and nothing else lands in the list" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const listed = try slotsOpts(arena, &.{"--json"});
+    try std.testing.expect(listed.json and !listed.remove);
+
+    const numbered = try slotsOpts(arena, &.{ "remove", "2", "3", "--yes" });
+    try std.testing.expect(numbered.remove and numbered.yes);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 3 }, numbered.numbers);
+
+    const all = try slotsOpts(arena, &.{ "remove", "--all", "--dry-run" });
+    try std.testing.expect(all.all and all.dry_run);
+
+    try std.testing.expectError(error.UnknownOption, slotsOpts(arena, &.{ "remove", "two" }));
+    if (slotsOpts(arena, &.{"--all"})) |_| {
+        std.debug.print("--all was accepted on the slot list, where it reads as a removal that never happens\n", .{});
+        return error.TestUnexpectedResult;
+    } else |_| {}
 }
 
 test "the version is a plain semantic version" {
@@ -89,12 +231,24 @@ test {
     _ = @import("git.zig");
     _ = @import("refusal.zig");
     _ = @import("ui.zig");
+    _ = @import("commands/build.zig");
+    _ = @import("commands/slots.zig");
+    _ = @import("slot/acquire.zig");
+    _ = @import("slot/args.zig");
+    _ = @import("slot/env.zig");
+    _ = @import("slot/home.zig");
+    _ = @import("slot/lock.zig");
+    _ = @import("slot/output.zig");
+    _ = @import("slot/products.zig");
+    _ = @import("slot/state.zig");
+    _ = @import("slot/sync.zig");
 }
 
 fn describe(err: anyerror) []const u8 {
     return switch (err) {
         error.UnknownCommand => "Unknown command. Run `pfxrun --help`.",
         error.UnknownOption => "Unknown option. Run `pfxrun --help`.",
+        error.NoHomeDirectory => "HOME is not set.",
         else => @errorName(err),
     };
 }

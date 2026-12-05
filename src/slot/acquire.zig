@@ -1,0 +1,200 @@
+const std = @import("std");
+const Io = std.Io;
+const app_mod = @import("../app.zig");
+const home = @import("home.zig");
+const lock = @import("lock.zig");
+const state_mod = @import("state.zig");
+const sync = @import("sync.zig");
+
+pub const Rank = struct {
+    n: u32,
+    tier: u2,
+    distance: u64,
+    used_at: i64,
+
+    fn lessThan(_: void, a: Rank, b: Rank) bool {
+        if (a.tier != b.tier) return a.tier < b.tier;
+        if (a.distance != b.distance) return a.distance < b.distance;
+        if (a.used_at != b.used_at) return a.used_at < b.used_at;
+        return a.n < b.n;
+    }
+};
+
+pub const Seen = struct {
+    n: u32,
+    state: state_mod.State,
+};
+
+pub fn order(gpa: std.mem.Allocator, worktree: []const u8, seen: []const Seen, distance: anytype) ![]Rank {
+    const ranks = try gpa.alloc(Rank, seen.len);
+    for (seen, ranks) |slot, *rank| {
+        const st = slot.state;
+        rank.* = .{ .n = slot.n, .tier = 2, .distance = 0, .used_at = st.used_at orelse 0 };
+        if (st.source != null and std.mem.eql(u8, st.source.?, worktree)) {
+            rank.tier = 0;
+        } else if (st.head) |head| {
+            rank.tier = 1;
+            rank.distance = distance.of(head) orelse std.math.maxInt(u64) - 1;
+        }
+    }
+    std.mem.sort(Rank, ranks, {}, Rank.lessThan);
+    return ranks;
+}
+
+pub const Distance = struct {
+    git: sync.Git,
+    worktree: []const u8,
+    head: []const u8,
+
+    pub fn of(self: Distance, slot_head: []const u8) ?u64 {
+        const changed = self.git.list(self.worktree, &.{ "diff", "-z", "--name-only", slot_head, self.head }) orelse return null;
+        return changed.len;
+    }
+};
+
+pub const Busy = struct {
+    n: u32,
+    holder: ?lock.Holder,
+};
+
+pub const Taken = struct {
+    slot: home.Slot,
+    held: lock.Held,
+    state: state_mod.State,
+};
+
+pub const Outcome = union(enum) {
+    taken: Taken,
+    busy: []Busy,
+};
+
+pub const Want = struct {
+    repo: home.Repo,
+    worktree: []const u8,
+    head: []const u8,
+    holder: lock.Holder,
+    slots: u32,
+    wait_seconds: u32,
+};
+
+pub fn holders(app: app_mod.App, paths: []const []const u8, numbers: []const u32) ![]Busy {
+    var out: std.ArrayList(Busy) = .empty;
+    for (paths, numbers) |path, n| switch (lock.probe(app.gpa, app.io, path)) {
+        .free => {},
+        .held => |holder| try out.append(app.gpa, .{ .n = n, .holder = holder }),
+    };
+    return out.toOwnedSlice(app.gpa);
+}
+
+fn describe(app: app_mod.App, busy: []const Busy, now: i64) void {
+    for (busy) |b| {
+        if (b.holder) |h| {
+            app.ui.info("  slot {d}: {s} ({s}), {d}s, pid {d}", .{ b.n, h.label, h.worktree, now - h.since, h.pid });
+        } else app.ui.info("  slot {d}: held", .{b.n});
+    }
+}
+
+pub fn take(app: app_mod.App, g: sync.Git, want: Want) !Outcome {
+    const started = app_mod.nowSeconds(app.io);
+    var told = false;
+    var last_note = started;
+    const count = @max(want.slots, 1);
+    const distance: Distance = .{ .git = g, .worktree = want.worktree, .head = want.head };
+    while (true) {
+        var seen: std.ArrayList(Seen) = .empty;
+        var slots: std.ArrayList(home.Slot) = .empty;
+        var n: u32 = 1;
+        while (n <= count) : (n += 1) {
+            const slot = try want.repo.slot(app.gpa, n);
+            try slots.append(app.gpa, slot);
+            try seen.append(app.gpa, .{ .n = n, .state = state_mod.load(app.gpa, app.io, slot.state) });
+        }
+        const ranks = try order(app.gpa, want.worktree, seen.items, distance);
+        for (ranks) |rank| {
+            const slot = slots.items[rank.n - 1];
+            if (try lock.tryTake(app.gpa, app.io, slot.lock, want.holder)) |held| {
+                return .{ .taken = .{ .slot = slot, .held = held, .state = seen.items[rank.n - 1].state } };
+            }
+        }
+
+        var paths: std.ArrayList([]const u8) = .empty;
+        var numbers: std.ArrayList(u32) = .empty;
+        for (slots.items) |slot| {
+            try paths.append(app.gpa, slot.lock);
+            try numbers.append(app.gpa, slot.n);
+        }
+        const now = app_mod.nowSeconds(app.io);
+        const busy = try holders(app, paths.items, numbers.items);
+        if (now - started >= want.wait_seconds) return .{ .busy = busy };
+        if (!told) {
+            app.ui.info("pfxrun: waiting for a build slot:", .{});
+            describe(app, busy, now);
+            app.ui.flush();
+            told = true;
+            last_note = now;
+        } else if (now - last_note >= 60) {
+            app.ui.info("pfxrun: still waiting for a build slot ({d}s)", .{now - started});
+            app.ui.flush();
+            last_note = now;
+        }
+        app.io.sleep(.fromSeconds(2), .awake) catch {};
+    }
+}
+
+pub fn permit(app: app_mod.App, slots_root: []const u8, jobs: u32, holder: lock.Holder, wait_seconds: u32) !?lock.Held {
+    const started = app_mod.nowSeconds(app.io);
+    var told = false;
+    const count = @max(jobs, 1);
+    while (true) {
+        var i: u32 = 1;
+        while (i <= count) : (i += 1) {
+            const path = try home.permit(app.gpa, slots_root, i);
+            if (try lock.tryTake(app.gpa, app.io, path, holder)) |held| return held;
+        }
+        const now = app_mod.nowSeconds(app.io);
+        if (now - started >= wait_seconds) return null;
+        if (!told) {
+            app.ui.info("pfxrun: {d} builds already run on this Mac; waiting for one to finish", .{count});
+            app.ui.flush();
+            told = true;
+        }
+        app.io.sleep(.fromSeconds(2), .awake) catch {};
+    }
+}
+
+const FixedDistance = struct {
+    table: []const struct { head: []const u8, d: ?u64 },
+    pub fn of(self: FixedDistance, head: []const u8) ?u64 {
+        for (self.table) |row| if (std.mem.eql(u8, row.head, head)) return row.d;
+        return null;
+    }
+};
+
+test "a worktree goes back to its own slot, then to the closest tree, and a never-built slot comes last" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const seen = [_]Seen{
+        .{ .n = 1, .state = .{} },
+        .{ .n = 2, .state = .{ .source = "/w/other", .head = "far", .used_at = 1 } },
+        .{ .n = 3, .state = .{ .source = "/w/other", .head = "near", .used_at = 9 } },
+        .{ .n = 4, .state = .{ .source = "/w/mine", .head = "far", .used_at = 2 } },
+        .{ .n = 5, .state = .{ .source = "/w/x", .head = "near", .used_at = 3 } },
+        .{ .n = 6, .state = .{ .source = "/w/y", .head = "unknown", .used_at = 0 } },
+    };
+    const distance: FixedDistance = .{ .table = &.{
+        .{ .head = "far", .d = 500 },
+        .{ .head = "near", .d = 2 },
+        .{ .head = "unknown", .d = null },
+    } };
+    const ranks = try order(arena, "/w/mine", &seen, distance);
+    var got: [6]u32 = undefined;
+    for (ranks, 0..) |r, i| got[i] = r.n;
+    const want = [_]u32{ 4, 5, 3, 2, 6, 1 };
+    if (!std.mem.eql(u32, &got, &want)) {
+        std.debug.print("slot order {any}, expected {any}: a worktree that loses its own warm slot rebuilds " ++
+            "what it already built, and a cold slot taken early costs a full build\n", .{ got, want });
+        return error.TestUnexpectedResult;
+    }
+}
