@@ -3,6 +3,8 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Zig](https://img.shields.io/badge/zig-0.17.1-orange.svg)](#build)
 
+**A fresh git worktree builds a 4,000-file iOS app with nothing to compile, and has the app running on a simulator of its own in 50 s instead of 4 minutes.** The numbers are in [What it saves](#what-it-saves).
+
 pfxrun runs Xcode and SwiftPM builds in warm build slots: folders that never move, a few per repository, so a build from a fresh git worktree is as incremental as one from the checkout it came from.
 
 ```
@@ -18,6 +20,44 @@ pfxrun: slot 1: xcodebuild exited 0 after 22.2s
 `pfxrun prepare` and `pfxrun forget` look after a worktree's Xcode state at both ends of its life: a new worktree gets the main checkout's resolved Swift packages as an APFS clone, and a worktree on its way out takes its DerivedData and its branch's simulators with it.
 
 A single small binary with no runtime, for macOS. It shells out to `git` and `du`, `pfxrun sim` to `xcrun`, `gh`, `tar`, `plutil` and `sqlite3`, and `pfxrun prepare` and `forget` to `defaults`, `plutil` and `xcrun`; everything else is the Zig standard library.
+
+## What it saves
+
+Measured in December 2026 on an Apple Silicon Mac, with an iOS app of about 4,000 Swift files in a few dozen Swift packages, built in a git worktree per task.
+
+### Builds
+
+| Build | Without pfxrun | With pfxrun |
+|---|---|---|
+| The app, first build in a fresh worktree | cold: all 3,963 Swift files compile | warm slot: 0 files compile |
+| One package for macOS, the first build in a fresh worktree (a commit hook) | 60 s (median) | 6 s |
+| The app with nothing changed | | 22–26 s, all of it plists, copies, signing and a script phase |
+
+A slot never moves, so its build records stay valid from one worktree to the next: pfxrun copies in only the files whose content differs and points the output back at the worktree.
+
+### Simulators
+
+End to end, from the command until the app answered its first request:
+
+| Run | Before | With `pfxrun sim` |
+|---|---|---|
+| A branch's first `--build` run | 252 s | 50 s: clone 3, build 22, boot 2, install 13, preferences 1 |
+| A later `--build` run | 71 s | 32 s |
+| The released app, on a new simulator | | 29–33 s: clone 4, download 7, install 16, preferences 2 |
+| The released app, on the same simulator again | | 5–7 s |
+| The template, once per Mac and runtime | | about 2 minutes |
+
+Before, every branch got a simulator created from scratch, which booted cold in about 25 s with every system service running, and its app built in the worktree's own build data. A clone of the template boots in 2–4 s with 128 unneeded services already off, and the build runs in a warm slot whose products are cloned into the worktree.
+
+### Worktrees
+
+- `pfxrun prepare` readies a fresh worktree in 1.3–1.7 s: the resolved Swift packages come over as an APFS clone, with nothing to download.
+- `pfxrun forget` gave back 9.6 GB for one finished worktree in about 10 s: 7.5 GB of DerivedData and a 2.1 GB simulator.
+
+### What it costs
+
+- **Disk.** A slot is a full mirror of the checkout with its own build data: three slots of that app take about 70 GB. `pfxrun slots remove` and `pfxrun slots remove --orphans` give it back.
+- **A slot is tied to its path.** Build records name absolute paths, so a slot moved to another folder rebuilds most of the project once.
 
 ## Install
 
