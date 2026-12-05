@@ -29,6 +29,15 @@ pub fn usage(gpa: std.mem.Allocator, io: Io, paths: []const []const u8) ![]u64 {
     return sizes;
 }
 
+pub fn isInside(gpa: std.mem.Allocator, parent: []const u8, child: []const u8) bool {
+    const rel = std.fs.path.relativePosix(gpa, parent, parent, child) catch return false;
+    return rel.len != 0 and !std.mem.startsWith(u8, rel, "..") and !std.fs.path.isAbsolute(rel);
+}
+
+pub fn realPath(gpa: std.mem.Allocator, io: Io, target: []const u8) []const u8 {
+    return Io.Dir.cwd().realPathFileAlloc(io, target, gpa) catch target;
+}
+
 pub const Presence = enum { present, missing, unknown };
 
 pub fn presence(io: Io, path: []const u8) Presence {
@@ -38,6 +47,19 @@ pub fn presence(io: Io, path: []const u8) Presence {
         else => .unknown,
     };
     return if (info.kind == .directory) .present else .missing;
+}
+
+pub fn isDirectory(io: Io, path: []const u8) bool {
+    return presence(io, path) == .present;
+}
+
+pub fn gone(io: Io, path: []const u8) bool {
+    if (path.len == 0) return true;
+    _ = Io.Dir.cwd().statFile(io, path, .{}) catch |err| return switch (err) {
+        error.FileNotFound, error.NotDir => true,
+        else => false,
+    };
+    return false;
 }
 
 pub fn removeChild(io: Io, parent: []const u8, path: []const u8) !void {
@@ -98,6 +120,45 @@ test "a checkout we are not allowed to look at is not the same answer as one tha
     try std.testing.expectEqual(Presence.missing, presence(io, removed));
     try std.testing.expectEqual(Presence.missing, presence(io, ""));
     try std.testing.expectEqual(Presence.present, presence(io, base));
+}
+
+test "a path inside a folder is not one that only shares its prefix, nor the folder itself" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expect(isInside(arena, "/a/b", "/a/b/c"));
+    try std.testing.expect(isInside(arena, "/a/b", "/a/b/c/d.xcodeproj"));
+    try std.testing.expect(!isInside(arena, "/a/b", "/a/b"));
+    try std.testing.expect(!isInside(arena, "/a/b", "/a/bc/d"));
+    try std.testing.expect(!isInside(arena, "/a/b", "/a"));
+}
+
+test "only a path that is definitely not there is gone, a file or a folder alike" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "Package.swift", .data = "" });
+    try tmp.dir.createDirPath(io, "sealed/app");
+
+    try std.testing.expect(!gone(io, base));
+    try std.testing.expect(!gone(io, try std.fs.path.join(arena, &.{ base, "Package.swift" })));
+    try std.testing.expect(gone(io, try std.fs.path.join(arena, &.{ base, "deleted" })));
+    try std.testing.expect(gone(io, try std.fs.path.join(arena, &.{ base, "Package.swift", "inside" })));
+
+    var sealed = try tmp.dir.openDir(io, "sealed", .{});
+    defer sealed.close(io);
+    try sealed.setPermissions(io, @enumFromInt(0o000));
+    defer sealed.setPermissions(io, @enumFromInt(0o700)) catch {};
+    if (gone(io, try std.fs.path.join(arena, &.{ base, "sealed", "app" }))) {
+        std.debug.print("a workspace behind a folder pfxrun cannot enter read as gone: its DerivedData would be offered for removal while the checkout still exists\n", .{});
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "removeChild refuses anything that is not a direct child" {

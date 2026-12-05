@@ -7,9 +7,7 @@ pub const max_label = 16;
 
 pub fn name(arena: Allocator, base: []const u8, branch: ?[]const u8) Allocator.Error![]const u8 {
     const b = branch orelse return base;
-    const dashed = try arena.dupe(u8, b);
-    std.mem.replaceScalar(u8, dashed, '/', '-');
-    return std.fmt.allocPrint(arena, "{s} {s}", .{ base, dashed });
+    return std.fmt.allocPrint(arena, "{s} {s}", .{ base, try dashed(arena, b) });
 }
 
 pub fn instanceName(arena: Allocator, base: []const u8, branch: ?[]const u8, label: []const u8) Allocator.Error![]const u8 {
@@ -27,6 +25,48 @@ pub fn validLabel(label: []const u8) bool {
         if (!std.ascii.isAlphanumeric(c)) return false;
     }
     return true;
+}
+
+pub fn dashed(arena: Allocator, branch: []const u8) Allocator.Error![]const u8 {
+    const out = try arena.dupe(u8, branch);
+    std.mem.replaceScalar(u8, out, '/', '-');
+    return out;
+}
+
+pub const Owned = struct {
+    base: []const u8,
+    branch: []const u8,
+    label: ?[]const u8,
+};
+
+pub fn owner(device_name: []const u8, bases: []const []const u8) ?Owned {
+    for (bases) |base| {
+        if (std.mem.eql(u8, device_name, base)) return null;
+        if (std.mem.startsWith(u8, device_name, base) and std.mem.startsWith(u8, device_name[base.len..], ": ")) return null;
+    }
+    var best: ?Owned = null;
+    for (bases) |base| {
+        const found = branchOf(device_name, base) orelse continue;
+        if (best == null or base.len > best.?.base.len) best = found;
+    }
+    return best;
+}
+
+fn branchOf(device_name: []const u8, base: []const u8) ?Owned {
+    if (base.len == 0 or device_name.len <= base.len + 1) return null;
+    if (!std.mem.startsWith(u8, device_name, base) or device_name[base.len] != ' ') return null;
+    const rest = device_name[base.len + 1 ..];
+    var words = std.mem.splitScalar(u8, rest, ' ');
+    const branch = words.next() orelse return null;
+    const label = words.next();
+    if (words.next() != null or !branchLike(branch)) return null;
+    if (label) |l| if (!validLabel(l)) return null;
+    return .{ .base = base, .branch = branch, .label = label };
+}
+
+fn branchLike(token: []const u8) bool {
+    if (token.len == 0) return false;
+    return std.mem.indexOfAny(u8, token, " :~^?*[\\") == null;
 }
 
 pub fn leftovers(arena: Allocator, devices: []const Device, base: []const u8, keep: []const []const u8) Allocator.Error![]const Device {
@@ -152,4 +192,42 @@ test "a branch's second simulator counts as that branch's: it is left over only 
     try std.testing.expectEqualStrings("GONE", found[0].udid);
     try std.testing.expectEqualStrings("GONE_OWN", found[1].udid);
     try std.testing.expectEqualStrings("PREFIX", found[2].udid);
+}
+
+test "a simulator belongs to the longest recorded name it starts with, as that name's branch or a branch's instance" {
+    const bases = [_][]const u8{ "Acme live", "Acme live beta", "Other" };
+
+    const own = owner("Acme live feature-acme-12-x", &bases).?;
+    try std.testing.expectEqualStrings("Acme live", own.base);
+    try std.testing.expectEqualStrings("feature-acme-12-x", own.branch);
+    try std.testing.expect(own.label == null);
+
+    const second = owner("Acme live feature-acme-12-x B", &bases).?;
+    try std.testing.expectEqualStrings("feature-acme-12-x", second.branch);
+    try std.testing.expectEqualStrings("B", second.label.?);
+
+    const longer = owner("Acme live beta main", &bases).?;
+    if (!std.mem.eql(u8, longer.base, "Acme live beta") or !std.mem.eql(u8, longer.branch, "main")) {
+        std.debug.print("a simulator of another recorded name was read as {s}'s branch {s}: forgetting that branch would delete another app's simulator\n", .{ longer.base, longer.branch });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "the app's own simulator, an instance without a branch, the template and names no branch can have belong to no branch" {
+    const bases = [_][]const u8{ "Acme", "Acme live" };
+    for ([_][]const u8{
+        "Acme live",
+        "Acme live: B",
+        "Acme live: template",
+        "Acme live feature-x template",
+        "Acme live feature-x B C",
+        "Acme live feature-x b-2",
+        "iPhone 18 Pro",
+    }) |device_name| {
+        if (owner(device_name, &bases)) |found| {
+            std.debug.print("{s} was read as {s}'s branch {s}: a cleanup of gone branches would delete it\n", .{ device_name, found.base, found.branch });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expect(owner("Acme liveliness main", &.{"Acme live"}) == null);
 }

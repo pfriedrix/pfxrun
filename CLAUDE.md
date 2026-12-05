@@ -4,8 +4,9 @@ Working notes for an agent editing this repo. `README.md` is the user-facing man
 each command does and why it behaves that way lives there, and is not repeated here.
 
 `pfxrun` is a single Zig binary, macOS only, pinned to **Zig 0.17.1**. It shells out to `git`
-and `du`, and `sim` to `xcrun`, `gh`, `tar`, `plutil` and `sqlite3`; everything else is the Zig
-standard library and libc (`clonefile`, `flock`).
+and `du`, `sim` to `xcrun`, `gh`, `tar`, `plutil` and `sqlite3`, and `prepare` and `forget` to
+`defaults`, `plutil` and `xcrun`; everything else is the Zig standard library and libc
+(`clonefile`, `flock`).
 
 **This repository is public.** Test fixtures, README examples, commit messages and PR bodies use
 invented data only — `/Users/me/src/app`, `Acme.xcodeproj`, scheme `App`, generic English names.
@@ -47,9 +48,10 @@ scratch folder.
 `src/` holds the units — one concern per file (`git.zig`, `disk.zig`, `exec.zig`,
 `refusal.zig`, `ui.zig`, `config.zig`), and `src/slot/` the units of the build slots
 (`acquire`, `args`, `env`, `home`, `lock`, `orphans`, `output`, `products`, `state`,
-`sync`), and `src/sim/` the units of the simulator run (`config`, `defaults`, `devices`, `json`,
-`names`, `plist`, `report`, `services`). `src/commands/` holds one file per subcommand,
-composing those units.
+`sync`), `src/sim/` the units of the simulator run (`config`, `defaults`, `devices`, `json`,
+`names`, `plist`, `record`, `report`, `services`), and `src/xcode/` those of a worktree's Xcode
+state (`derived`, `packages`, `plist`, `settings`, `workspace`). `src/commands/` holds one file
+per subcommand, composing those units.
 Shared behavior belongs in a `src/` module with its own tests, not inside a command file.
 
 A subcommand is wired in three places, and a change to its flags usually touches all three:
@@ -90,13 +92,17 @@ Conventions inside a test:
 - Shelling out to real `git` inside a `tmpDir` is the accepted style, not a smell — see
   `slot/sync.zig`'s mirror tests.
 - Never let a test touch real state under `$HOME`. Build a `std.process.Environ.Map` and set
-  `HOME` to a temp folder and `PFXRUN_SLOTS` to one inside it.
+  `HOME` to a temp folder and `PFXRUN_SLOTS` to one inside it, and for `prepare` and `forget`
+  `PFXRUN_DERIVED_DATA` too: without it they read Xcode's real DerivedData root. Git helpers
+  that take `environ` run git with that map, so a test passes `PATH` and, for a folder that
+  must not be a checkout, `GIT_CEILING_DIRECTORIES` (the temp folder sits inside this repo).
 - A command is tested through its `run` with an `App` whose `ui` writes into fixed buffers
   (`Bench` in `commands/build.zig` and `commands/slots.zig`); a fake `xcodebuild` is a shell
   script on disk. `sim` is tested the same way through `Fake` in `commands/sim.zig`: every tool
   it runs is a script in the test's folder (`Opts.tools`) that logs its call to `calls.log`,
   and a test asserts on that log. Its `--build` tests make a real git checkout and build in a
-  real slot under the test's `PFXRUN_SLOTS`, with a fake `xcodebuild`.
+  real slot under the test's `PFXRUN_SLOTS`, with a fake `xcodebuild`. `forget`'s `Bench` does
+  the same with one fake `xcrun` that answers from `devices.json` and logs to `xcrun.log`.
 - Failure messages carry what a wrong answer costs, not just the mismatch.
 
 Do not "simplify" `build.zig`'s separate `test_mod`: reusing the executable's module makes
@@ -120,8 +126,9 @@ Do not "simplify" `build.zig`'s separate `test_mod`: reusing the executable's mo
   which capture into fixed buffers.
 - **JSON contracts are stable surface.** Every key is always present, absent values are
   `null` rather than dropped, failures come back as `{"error":{"code","message","choices"}}`
-  on stdout with exit 1. `slots orphans --json` and `slots remove --orphans --json` are read by
-  another tool's cleanup command; adding a key is cheap, renaming or dropping one breaks it.
+  on stdout with exit 1. `slots orphans --json`, `slots remove --orphans --json`, `prepare
+  --json` and `forget --json` (both forms) are read by another tool's worktree commands; adding
+  a key is cheap, renaming or dropping one breaks it.
 - **A refusal returns `error.Failed`; only `main` exits.** `refusal.refuse` prints the reason
   (and, under `--json`, the payload) and hands back `error.Failed`, which `main` turns into
   exit 1 without a second message. `build` is the exception: its refusals return the exit
@@ -134,6 +141,50 @@ Do not "simplify" `build.zig`'s separate `test_mod`: reusing the executable's mo
   when git lists no branch. A change to `sim/names.zig` changes which simulators a caller's
   existing runs find, and which ones the cleanup deletes: the names are a contract with the
   simulators already on a machine.
+- **The simulator records are a contract too.** `forget` finds a worktree's simulators only
+  through the names `sim --build` wrote to `~/Library/Caches/pfxrun/simulators/`, keyed by the
+  repository's main checkout (`git rev-parse --git-common-dir`, so a worktree and its checkout
+  write the same record). Changing the file name, its keys or what `main` means leaves every
+  existing simulator unfindable, and `forget` then deletes none of them rather than guessing.
+  No record means no simulator is touched, on purpose.
+- **`names.owner` decides what `forget` may delete.** A name exactly equal to a recorded base,
+  or with `": "` after it (the app's own, an instance without a branch, the template), belongs
+  to no branch, and the longest matching base wins: with `Acme` and `Acme live` both recorded,
+  `Acme live fix-login` is `Acme live`'s, not branch `live` of `Acme`. Loosening it puts the template or another app's simulators within reach.
+- **A seeded `workspace-state.json` is rewritten through a JSON parse, never by string
+  replacement.** A layout that nests worktrees inside the main checkout (`<main>/.worktrees/…`)
+  makes the donor root a prefix of the target root, so a replace of `"/x/App/` by
+  `"/x/App/.worktrees/fix-login/` leaves output that still contains the donor prefix, and a
+  second pass rewrites it twice. `packages.rewriteValue` touches each string once, by prefix with
+  a `/` boundary (`/x/AppOther` is not `/x/App`), and by the *longest* matching prefix rather
+  than the first move listed: a workspace-relative donor's `SourcePackages` lies inside the donor
+  checkout, so trying the checkout first sends a package path from Xcode's folder to the
+  worktree's Xcode folder instead of the root's `SourcePackages`. Measured against a real Xcode:
+  the re-serialised file (other whitespace, same values) resolves with no package file changed.
+  The DerivedData folder name is `stem-` plus Xcode's MD5-based hash of the workspace path;
+  `packages.folderName` was checked against folders Xcode made itself before its fixtures were
+  computed. A wrong hash fails silently: the seed lands in a folder Xcode never opens.
+- **A workspace-relative DerivedData setting names the root, not the folder.** With
+  `DerivedDataLocationStyle` `WorkspaceRelativePath` in
+  `xcuserdata/<user>.xcuserdatad/WorkspaceSettings.xcsettings`, Xcode builds into
+  `<directory holding the project>/<DerivedDataCustomLocation>/<workspace name>`, with no hash,
+  and keeps its module and compilation caches in the root beside that folder;
+  `xcodebuild -derivedDataPath <root>` builds into the root itself. `packages.place` therefore
+  seeds the subfolder: seeding the root compiles, passes a test written against the root, and
+  Xcode resolves every package again. The root's own `SourcePackages` is xcodebuild's, and
+  `packages.seedRoot` seeds it as a second copy only when the root lies strictly inside the
+  worktree, from the donor's root when it holds packages (`rootDonor`) and its Xcode folder
+  otherwise. Xcode's folder's `info.plist` holds a *relative* `WorkspacePath`
+  (`../../Acme.xcodeproj`), which `derived.list` would read against the process's cwd; it scans
+  only Xcode's shared root, where every path is absolute, so do not point it at a
+  workspace-relative root without resolving the path against the folder. `settings.inherit`
+  copies the main checkout's file only when it reads as `.relative`: an `AbsolutePath` reads as
+  `.standard` like no file at all, yet in the worktree it sends Xcode to a folder under that path
+  that neither the seed nor `forget` ever finds. The settings file is found through `USER` from
+  `app.environ`; a test that leaves `USER` unset reads none, which keeps the person's own Xcode
+  settings out of every other test.
+- **DerivedData orphans need a definitely gone workspace.** `disk.gone` is true only for
+  `FileNotFound`/`NotDir`; a permission error or an unmounted volume keeps the folder.
 - **`sim` runs `build` in-process.** It passes `build.Opts.log` (the command's output goes to
   `<derived_data>/xcodebuild.log`), `watch` (the waits for a slot or a permit become `wait_*`
   steps) and a `ui.failure` sink (a refusal's reason comes back as text), so none of `build`'s

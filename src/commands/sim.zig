@@ -11,6 +11,7 @@ const devices = @import("../sim/devices.zig");
 const json = @import("../sim/json.zig");
 const names = @import("../sim/names.zig");
 const plist = @import("../sim/plist.zig");
+const record = @import("../sim/record.zig");
 const report_mod = @import("../sim/report.zig");
 const services = @import("../sim/services.zig");
 
@@ -176,6 +177,7 @@ const Ran = struct {
 
 const Checkout = struct {
     root: []const u8,
+    main: []const u8,
     branch: []const u8,
 };
 
@@ -321,6 +323,7 @@ const Session = struct {
         const checkout = if (opts.build) try self.located() else null;
 
         const base = self.config.simulator.name;
+        if (checkout) |c| record.write(self.arena, self.io, self.cache, c.main, base) catch {};
         const branch = if (checkout) |c| c.branch else null;
         const name = if (opts.instance) |label| try names.instanceName(self.arena, base, branch, label) else try names.name(self.arena, base, branch);
         const picked = try self.chosenSimulator(name, checkout);
@@ -404,7 +407,9 @@ const Session = struct {
             return self.fail(kinds.config_invalid, "--build builds {s}, which has no {s} that {s} names.", .{ root, build.project, self.config_path });
         }
         const branch = (try self.checked(kinds.not_a_repository, .git, &.{ "-C", root, "rev-parse", "--abbrev-ref", "HEAD" })).text();
-        return .{ .root = root, .branch = branch };
+        const common = try self.run(.git, &.{ "-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir" });
+        const main = if (common.ok and eql(std.fs.path.basename(common.text()), ".git")) std.fs.path.dirname(common.text()) orelse root else root;
+        return .{ .root = root, .main = main, .branch = branch };
     }
 
     fn chosenSimulator(self: *Session, name: []const u8, checkout: ?Checkout) Error!Picked {
@@ -2658,20 +2663,21 @@ test "--build builds the checkout's scheme in a build slot for the simulator it 
     try expectCalls(&.{
         try fake.line("git -C {s} rev-parse --show-toplevel", .{root}),
         try fake.line("git -C {s} rev-parse --abbrev-ref HEAD", .{root}),
+        try fake.line("git -C {s} rev-parse --path-format=absolute --git-common-dir", .{root}),
         "xcrun simctl list devices -j",
         try fake.line("git -C {s} for-each-ref --format=%(refname:short) refs/heads", .{root}),
         "xcrun simctl list runtimes -j",
         "xcrun simctl list devices -j",
         "xcrun simctl clone " ++ fx.template_udid ++ " " ++ fx.branch_name,
         try fake.line("git -C {s} rev-parse HEAD", .{root}),
-    }, calls[0..8]);
-    try std.testing.expect(std.mem.startsWith(u8, calls[8], "xcodebuild -project "));
-    try expectMentions(calls[8], &.{ "-scheme App -configuration Debug -destination platform=iOS Simulator,id=" ++ fx.udid ++ " ACME_BUILD=7 build -derivedDataPath ", try fake.path("slots") });
+    }, calls[0..9]);
+    try std.testing.expect(std.mem.startsWith(u8, calls[9], "xcodebuild -project "));
+    try expectMentions(calls[9], &.{ "-scheme App -configuration Debug -destination platform=iOS Simulator,id=" ++ fx.udid ++ " ACME_BUILD=7 build -derivedDataPath ", try fake.path("slots") });
     try expectCalls(&.{
         "xcrun simctl bootstatus " ++ fx.udid ++ " -b",
         "xcrun simctl terminate " ++ fx.udid ++ " " ++ fx.bundle,
         try fake.line("xcrun simctl install " ++ fx.udid ++ " {s}/Build/Products/Debug-iphonesimulator/Acme.app", .{derived}),
-    }, calls[9..12]);
+    }, calls[10..13]);
     try std.testing.expectEqual(@as(usize, 0), count(calls, "gh "));
 
     try std.testing.expectEqualStrings(fx.branch_name, field(result, "simulator").string);
@@ -2682,6 +2688,28 @@ test "--build builds the checkout's scheme in a build slot for the simulator it 
     try expectMentions(try fake.read("checkout/DerivedData/xcodebuild.log"), &.{"** BUILD SUCCEEDED **"});
     try expectMentions(fake.err, &.{ try fake.line("pfxrun: building App into {s}…", .{derived}), "pfxrun: slot 1: " });
     try std.testing.expect(!try lockHeld(try productsLock(fake.arena, try fake.path(fx.cache), derived)));
+}
+
+test "--build records the config's simulator name under the repository's main checkout, from the checkout or one of its worktrees, so forget can find its simulators" {
+    var fake: Fake = undefined;
+    try fake.init(.{ .devices_json = fx.template_simulators });
+    defer fake.deinit();
+    try fake.repo(.branch);
+    const linked = try fake.path("linked");
+    try sync.runGitForTest(fake.arena, fx.io, fake.checkout, &.{ "worktree", "add", "-q", linked, "-b", "feature/acme-13" });
+
+    var o = try fake.buildOpts();
+    o.checkout = linked;
+    _ = try fake.launched(o);
+    _ = try fake.launched(try fake.buildOpts());
+
+    const records = try record.list(fake.arena, fx.io, try fake.path(fx.cache));
+    if (records.len != 1 or !eql(records[0].main, fake.checkout) or !eql(records[0].name, "Acme live")) {
+        std.debug.print("the records were {any}: pfxrun forget would find no simulator for this repository, or one per worktree\n", .{records});
+        return error.TestUnexpectedResult;
+    }
+    _ = try fake.launched(try fake.opts());
+    try std.testing.expectEqual(@as(usize, 1), (try record.list(fake.arena, fx.io, try fake.path(fx.cache))).len);
 }
 
 test "--build passes the destination the config names to xcodebuild as given, instead of the simulator it runs on" {
