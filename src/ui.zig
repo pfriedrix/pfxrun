@@ -53,6 +53,7 @@ pub const Ui = struct {
     out: *Io.Writer,
     err: *Io.Writer,
     divert: bool = false,
+    failure: ?*Io.Writer = null,
 
     fn log(self: Ui) *Io.Writer {
         return if (self.divert) self.err else self.out;
@@ -79,6 +80,10 @@ pub const Ui = struct {
     }
 
     pub fn fail(self: Ui, comptime fmt: []const u8, args: anytype) void {
+        if (self.failure) |sink| {
+            sink.print(fmt ++ "\n", args) catch {};
+            return;
+        }
         self.flush();
         self.err.print("{f} " ++ fmt ++ "\n", .{red("✗")} ++ args) catch {};
         self.err.flush() catch {};
@@ -142,6 +147,29 @@ pub const Bytes = struct {
 
 pub fn bytes(value: u64) Bytes {
     return .{ .value = value };
+}
+
+test "a failure goes to the caller's sink as plain text when it gives one, and to stderr otherwise" {
+    var out_buf: [256]u8 = undefined;
+    var err_buf: [256]u8 = undefined;
+    var sink_buf: [256]u8 = undefined;
+    var out: Io.Writer = .fixed(&out_buf);
+    var err: Io.Writer = .fixed(&err_buf);
+    var sink: Io.Writer = .fixed(&sink_buf);
+
+    const plain: Ui = .{ .io = std.testing.io, .out = &out, .err = &err };
+    plain.fail("slot {d} is gone", .{3});
+    try std.testing.expect(std.mem.indexOf(u8, err.buffered(), "slot 3 is gone") != null);
+
+    err = .fixed(&err_buf);
+    const caught: Ui = .{ .io = std.testing.io, .out = &out, .err = &err, .failure = &sink };
+    caught.fail("slot {d} is gone", .{3});
+    if (err.buffered().len != 0) {
+        std.debug.print("a failure the caller takes as its own message also reached stderr, so it is said twice: {s}\n", .{err.buffered()});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqualStrings("slot 3 is gone\n", sink.buffered());
+    try std.testing.expectEqualStrings("", out.buffered());
 }
 
 test "bytes keeps one decimal only below ten units" {

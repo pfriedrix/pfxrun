@@ -18,6 +18,8 @@ pub const Opts = struct {
     argv: []const []const u8 = &.{},
     cwd: ?[]const u8 = null,
     products: ?[]const u8 = null,
+    log: ?*Io.Writer = null,
+    watch: ?acquire.Watch = null,
 };
 
 pub const code = struct {
@@ -137,6 +139,7 @@ pub fn run(base: app_mod.App, opts: Opts) u8 {
         .holder = holder,
         .slots = cfg.slots,
         .wait_seconds = cfg.slotWait,
+        .watch = opts.watch,
     }) catch return refuse(app, code.sync_failed, "sync_failed", "Could not take a slot in {s}.", .{repo.dir});
     const taken = switch (outcome) {
         .taken => |t| t,
@@ -149,7 +152,7 @@ pub fn run(base: app_mod.App, opts: Opts) u8 {
         },
     };
     defer taken.held.release(app.io);
-    return inSlot(app, g, cfg, slots_root, taken, .{ .top = top, .head = head, .cwd = cwd, .argv = argv, .holder = holder, .products = products });
+    return inSlot(app, g, cfg, slots_root, taken, .{ .top = top, .head = head, .cwd = cwd, .argv = argv, .holder = holder, .products = products, .log = opts.log, .watch = opts.watch });
 }
 
 fn inPlace(app: app_mod.App, argv: []const []const u8, cwd: []const u8, products: ?[]const u8) u8 {
@@ -164,6 +167,8 @@ const Call = struct {
     argv: []const []const u8,
     holder: lock.Holder,
     products: ?[]const u8 = null,
+    log: ?*Io.Writer = null,
+    watch: ?acquire.Watch = null,
 };
 
 fn ensureCheckout(app: app_mod.App, g: sync.Git, slot: home.Slot, top: []const u8, head: []const u8) bool {
@@ -211,7 +216,7 @@ fn inSlot(app: app_mod.App, g: sync.Git, cfg: config.Config, slots_root: []const
     const mapped = args_mod.map(app.gpa, call.argv, .{ .worktree = call.top, .src = slot.src, .caller_cwd = call.cwd }, if (xcode) derived_data else null) catch
         return code.tool_missing;
 
-    const permit = acquire.permit(app, slots_root, cfg.slotJobs, call.holder, cfg.slotWait) catch null;
+    const permit = acquire.permit(app, slots_root, cfg.slotJobs, call.holder, cfg.slotWait, call.watch) catch null;
     const held = permit orelse
         return refuse(app, code.slots_busy, "slots_busy", "{d} builds kept running on this Mac for {d}s; run the same command again.", .{ cfg.slotJobs, cfg.slotWait });
 
@@ -223,7 +228,7 @@ fn inSlot(app: app_mod.App, g: sync.Git, cfg: config.Config, slots_root: []const
         held.release(app.io);
         return code.tool_missing;
     };
-    var sink: Sink = .{ .out = app.ui.out, .err = app.ui.err, .mapper = &mapper };
+    var sink: Sink = .{ .out = call.log orelse app.ui.out, .err = call.log orelse app.ui.err, .mapper = &mapper };
     app.ui.flush();
     const started = Io.Timestamp.now(app.io, .awake);
     const status = exec.stream(app.gpa, app.io, mapped, slot_cwd, &child_env, &sink) catch {
@@ -308,6 +313,10 @@ const Bench = struct {
     }
 
     fn runWith(self: *Bench, cwd: []const u8, argv: []const []const u8, products: ?[]const u8) u8 {
+        return self.runOpts(.{ .argv = argv, .cwd = cwd, .products = products });
+    }
+
+    fn runOpts(self: *Bench, opts: Opts) u8 {
         self.out = .fixed(&self.out_buf);
         self.err = .fixed(&self.err_buf);
         const app: app_mod.App = .{
@@ -316,7 +325,7 @@ const Bench = struct {
             .environ = &self.environ,
             .ui = .{ .io = self.io, .out = &self.out, .err = &self.err },
         };
-        return @import("build.zig").run(app, .{ .argv = argv, .cwd = cwd, .products = products });
+        return @import("build.zig").run(app, opts);
     }
 
     fn file(self: *Bench, rel: []const u8, data: []const u8) !void {
@@ -559,6 +568,75 @@ test "--products is refused before any slot is taken for a command that is not x
         return error.TestUnexpectedResult;
     }
     try std.testing.expect(pathExists(b.io, b.environ.get("PFXRUN_SLOTS").?) == false);
+}
+
+test "with a log, the command's output goes into it with the worktree's paths, and none of it reaches stdout or stderr" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Bench = undefined;
+    try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+
+    var log_buf: [4096]u8 = undefined;
+    var log: Io.Writer = .fixed(&log_buf);
+    const status = b.runOpts(.{ .argv = &.{ "/bin/sh", "-c", "echo \"$PWD/App/x.txt:1:1: error: out\"; echo err >&2; exit 3" }, .cwd = b.top, .log = &log });
+    try std.testing.expectEqual(@as(u8, 3), status);
+    try std.testing.expect(contains(log.buffered(), try std.fmt.allocPrint(arena, "{s}/App/x.txt:1:1: error: out\n", .{b.top})));
+    try std.testing.expect(contains(log.buffered(), "err\n"));
+    if (b.out.buffered().len != 0 or contains(b.err.buffered(), "error: out")) {
+        std.debug.print("the command's output reached the caller's own streams, where a caller printing JSON on stdout breaks: {s}\n", .{b.out.buffered()});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(contains(b.err.buffered(), "pfxrun: slot 1: sh exited 3"));
+}
+
+const Heard = struct {
+    began: usize = 0,
+    ended: usize = 0,
+    slots: usize = 0,
+
+    fn watch(self: *Heard) acquire.Watch {
+        return .{ .context = self, .began = onBegan, .ended = onEnded };
+    }
+
+    fn onBegan(context: *anyopaque, waiting: acquire.Waiting) void {
+        const self: *Heard = @ptrCast(@alignCast(context));
+        self.began += 1;
+        if (waiting == .slot) self.slots = waiting.slot.len;
+    }
+
+    fn onEnded(context: *anyopaque) void {
+        const self: *Heard = @ptrCast(@alignCast(context));
+        self.ended += 1;
+    }
+};
+
+test "a caller that watches the wait for a slot hears when it begins and ends, and pfxrun prints no waiting lines of its own" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Bench = undefined;
+    try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+    try b.config("{\"slots\": 1, \"slotWait\": 1}");
+
+    const repo = try home.repo(arena, b.environ.get("PFXRUN_SLOTS").?, b.top);
+    const slot = try repo.slot(arena, 1);
+    const held = (try lock.tryTake(arena, std.testing.io, slot.lock, .{ .pid = 4242, .worktree = "/w/other", .label = "xcodebuild -scheme App build", .since = 0 })).?;
+    defer held.release(std.testing.io);
+
+    var heard: Heard = .{};
+    try std.testing.expectEqual(code.slots_busy, b.runOpts(.{ .argv = &.{ "/bin/sh", "-c", "true" }, .cwd = b.top, .watch = heard.watch() }));
+    try std.testing.expectEqual(@as(usize, 1), heard.began);
+    try std.testing.expectEqual(@as(usize, 1), heard.ended);
+    try std.testing.expectEqual(@as(usize, 1), heard.slots);
+    if (contains(b.err.buffered(), "waiting for a build slot")) {
+        std.debug.print("pfxrun printed its own waiting lines beside the caller's, so a caller printing events gets a line that is not one: {s}\n", .{b.err.buffered()});
+        return error.TestUnexpectedResult;
+    }
 }
 
 fn pathExists(io: Io, path: []const u8) bool {
