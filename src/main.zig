@@ -57,8 +57,8 @@ pub fn main(init: std.process.Init) !void {
 
     var out_buffer: [16 * 1024]u8 = undefined;
     var err_buffer: [4 * 1024]u8 = undefined;
-    var out_writer: Io.File.Writer = .init(.stdout(), io, &out_buffer);
-    var err_writer: Io.File.Writer = .init(.stderr(), io, &err_buffer);
+    var out_writer: Io.File.Writer = .initStreaming(.stdout(), io, &out_buffer);
+    var err_writer: Io.File.Writer = .initStreaming(.stderr(), io, &err_buffer);
 
     const app: app_mod.App = .{
         .gpa = arena,
@@ -74,13 +74,9 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(arena);
     if (args.len > 1 and eq(args[1], "build")) {
-        var out_stream: Io.File.Writer = .initStreaming(.stdout(), io, &out_buffer);
-        var err_stream: Io.File.Writer = .initStreaming(.stderr(), io, &err_buffer);
-        var streaming = app;
-        streaming.ui.out = &out_stream.interface;
-        streaming.ui.err = &err_stream.interface;
-        const status = buildCommand(streaming, args[2..]);
-        streaming.ui.flush();
+        const status = buildCommand(app, args[2..]);
+        app.ui.flush();
+        app.ui.err.flush() catch {};
         std.process.exit(status);
     }
     dispatch(app, args[1..]) catch |err| {
