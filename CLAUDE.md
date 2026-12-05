@@ -1,0 +1,158 @@
+# CLAUDE.md
+
+Working notes for an agent editing this repo. `README.md` is the user-facing manual — what
+each command does and why it behaves that way lives there, and is not repeated here.
+
+`pfxrun` is a single Zig binary, macOS only, pinned to **Zig 0.17.1**. It shells out to `git`
+and `du`; everything else is the Zig standard library and libc (`clonefile`, `flock`).
+
+**This repository is public.** Test fixtures, README examples, commit messages and PR bodies use
+invented data only — `/Users/me/src/app`, `Acme.xcodeproj`, scheme `App`, generic English names.
+Never paste what a run on a real machine printed: repository names, paths, user names, hashes.
+A live check informs the code; its values stay out of the repo.
+
+## Commands
+
+Run from the repo root:
+
+```bash
+zig build test --summary all       # unit tests
+zig build                          # debug binary → zig-out/bin/pfxrun
+zig build -Doptimize=ReleaseFast   # what PATH should be serving
+zig build run -- slots             # run without installing
+```
+
+`zig build test` compiles every module but never links the executable, so it cannot tell
+you that `pfxrun` still builds — run `zig build` too. That is exactly what
+`.github/workflows/ci.yml` does on every PR into `master`, on a pinned `macos-15` runner
+with Zig pinned to `0.17.1`. Bumping the Zig version means editing the pin in that workflow
+**and** README's Build section — both are commented as having to match.
+
+A push to `master` also makes the release build and its `publish` job replaces
+`pfxrun.tar.gz` on the `latest` prerelease, which `install.sh` downloads through `gh`. Two
+things there look tidier the wrong way. The build takes `-Dcpu=apple_m1`, not
+`-Dtarget=aarch64-macos` as a Zig cross build usually would: a non-native target finds no SDK
+to link libc against. And `install.sh` runs as `… | bash`, so bash reads the script from the
+same stdin its commands inherit: every `gh` call in it takes `< /dev/null`, or the first one
+that reads stdin swallows the rest of the script. The binary lands by `mv` from a staging
+folder in the same directory, never by extracting over it: a signed Mach-O rewritten in place
+is killed at its next launch.
+
+Never try a change against the real slot root: every manual run sets `PFXRUN_SLOTS` to a
+scratch folder.
+
+## Layout
+
+`src/` holds the units — one concern per file (`git.zig`, `disk.zig`, `exec.zig`,
+`refusal.zig`, `ui.zig`, `config.zig`), and `src/slot/` the units of the build slots
+(`acquire`, `args`, `env`, `home`, `lock`, `orphans`, `output`, `products`, `state`,
+`sync`). `src/commands/` holds one file per subcommand, composing those units.
+Shared behavior belongs in a `src/` module with its own tests, not inside a command file.
+
+A subcommand is wired in three places, and a change to its flags usually touches all three:
+
+1. the `usage` string literal in `src/main.zig` (the help text is hand-written, not derived),
+2. a `<name>Command` / `<name>Opts` function in `src/main.zig` that parses argv into the
+   command's `Opts`,
+3. `Opts` plus `pub fn run(app, opts)` in `src/commands/<name>.zig`.
+
+`dispatch` in `src/main.zig` maps the first argument to those functions. Every action is
+named explicitly — there is no default command and no magic dispatch. `build` is taken
+before `dispatch`, because it exits with the command's own status rather than 0 or 1.
+
+`app.App` (`src/app.zig`) is the context every command takes by value: `gpa`, `io`,
+`environ`, `ui`. There are no globals and nothing reads the environment directly — go
+through `app.environ`.
+
+`app.gpa` is the **process arena** from `std.process.Init`, so command-path allocations
+live until exit and are generally not freed. Tests are the leak-checked side of that.
+
+## Tests
+
+Tests are in-source: a `test "…"` block at the bottom of the module it covers. There is no
+`tests/` directory and no separate test target — `build.zig` defines the single `test` step
+over a test module rooted at `src/main.zig`.
+
+**The trap that matters here:** Zig collects tests only from files the test root reaches, and
+`src/main.zig`'s bottom `test { … }` block names every module by hand. A file missing from
+that list contributes **zero** tests and `zig build test` still reports success. If you add
+a source file, add its `_ = @import("…")` line there in the same change, and sanity-check
+the pass count moved.
+
+Conventions inside a test:
+
+- `std.testing.allocator` for the allocator (leak-checked; free everything, or wrap it in an
+  `ArenaAllocator` for the test's duration).
+- `std.testing.io` for the `Io` parameter, `std.testing.tmpDir(.{})` for anything on disk.
+- Shelling out to real `git` inside a `tmpDir` is the accepted style, not a smell — see
+  `slot/sync.zig`'s mirror tests.
+- Never let a test touch real state under `$HOME`. Build a `std.process.Environ.Map` and set
+  `HOME` to a temp folder and `PFXRUN_SLOTS` to one inside it.
+- A command is tested through its `run` with an `App` whose `ui` writes into fixed buffers
+  (`Bench` in `commands/build.zig` and `commands/slots.zig`); a fake `xcodebuild` is a shell
+  script on disk.
+- Failure messages carry what a wrong answer costs, not just the mismatch.
+
+Do not "simplify" `build.zig`'s separate `test_mod`: reusing the executable's module makes
+`zig build test` reuse the executable compilation and silently run nothing.
+
+## Traps
+
+- **Zig 0.17 API, not 0.14–0.16.** `main` takes `std.process.Init`; `Io` is threaded through
+  every I/O call; it is `std.Io.File` and `Io.Dir.cwd()`, not `std.fs.File`. There is no
+  `@cImport` (declare a libc function `extern "c"`, as `clonefile` is) and no `**` — repeat with
+  `@as([n]u8, @splat('x'))`. Pre-0.17 snippets from memory or the web will not compile.
+- **All output goes through `app.ui`** — `info`, `success`, `warn`, `hint`, `fail`,
+  `payload`. Never `std.debug.print` outside tests and never a raw stdout write. In machine
+  mode the command sets `app.ui.divert = opts.json`, which moves the whole log vocabulary to
+  stderr so stdout carries nothing but `ui.payload`. `build` always diverts: its stdout is the
+  command's.
+- **Every writer is a streaming writer.** `Io.File.Writer.init` writes at an offset it tracks
+  from 0, so with stdout redirected to a file that already has lines in it, the first write
+  lands over them, and with `> log 2>&1` stdout and stderr overwrite each other. `main` makes
+  both writers with `initStreaming`. Going back to `init` compiles and passes every test,
+  which capture into fixed buffers.
+- **JSON contracts are stable surface.** Every key is always present, absent values are
+  `null` rather than dropped, failures come back as `{"error":{"code","message","choices"}}`
+  on stdout with exit 1. `slots orphans --json` and `slots remove --orphans --json` are read by
+  another tool's cleanup command; adding a key is cheap, renaming or dropping one breaks it.
+- **A refusal returns `error.Failed`; only `main` exits.** `refusal.refuse` prints the reason
+  (and, under `--json`, the payload) and hands back `error.Failed`, which `main` turns into
+  exit 1 without a second message. `build` is the exception: its refusals return the exit
+  code (`build.zig` `code`), because a caller tells pfxrun's failure from the command's by it.
+- **Nothing asks.** No picker and no confirm prompt: a removal refuses with
+  `confirmation_required` unless `--dry-run` or `--yes` says which was meant, and a choice
+  pfxrun cannot make is a refusal with `choices`.
+- **Exit codes 101–115 are a contract.** Callers that forward to pfxrun tell its own failure
+  from the command's by them, so a number keeps its meaning. A new failure gets a new number,
+  never a reused one.
+- **A slot's environment is a denylist, and it is the build's cache key.** Xcode hashes the
+  environment into its build plan, so one variable that differs per terminal or session
+  re-plans the build in every worktree and the slot is no warmer than a fresh checkout.
+  `slot/env.forCommand` drops git's repository variables and terminal and session ones; a new
+  terminal or agent that exports its own per-session variable belongs on that list. The test
+  compares `env | sort` from two worktrees and two sessions byte for byte.
+- **A slot's checkout is a git worktree of the repository.** It is made with
+  `git worktree add`, so `git worktree list` in the repository shows it, and git keeps a record
+  of its path. Anything that moves a slot must run `git worktree repair` in the moved checkout,
+  because a prune drops a record whose path is gone and every later mirror into that slot then
+  fails with 114.
+- **Lock holder JSON is read from a stack buffer** and must be copied before parsing: the
+  parsed strings point into it.
+
+## Style
+
+**The Zig sources carry no comments.** No `//!` module headers, no `///` on declarations,
+no inline notes. Do not add one to explain a change you are making.
+
+That leaves three places for a "why": the commit message, this file's **Traps** section (for
+anything that would bite the next person editing the file), or README (for anything a *user*
+of `pfxrun` would want). Reach for `git log -p` and `git blame` when a line looks arbitrary.
+
+Test names carry the rest. A `test "…"` string is a sentence about the behaviour, not a label
+for the function: `test "a fresh worktree of a commit the slot already holds mirrors
+nothing"` survives the loss of its comment; `test "mirror"` would not.
+
+Default branch is `master`. Branch prefixes: `feature/`, `fix/`, `docs/`, `chore/`. Commits are
+Conventional Commits in English, `<type>(<scope>): <subject>`, with no co-author or generated-by
+trailer.
