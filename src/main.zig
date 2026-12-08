@@ -5,11 +5,14 @@ const app_mod = @import("app.zig");
 const build_cmd = @import("commands/build.zig");
 const forget_cmd = @import("commands/forget.zig");
 const prepare_cmd = @import("commands/prepare.zig");
+const shim_cmd = @import("commands/shim.zig");
 const sim_cmd = @import("commands/sim.zig");
 const slots_cmd = @import("commands/slots.zig");
+const xcodebuild_cmd = @import("commands/xcodebuild.zig");
 const ui = @import("ui.zig");
 
-const version = "0.1.0";
+const build_options = @import("build_options");
+const version = build_options.version;
 
 const usage =
     \\Usage: pfxrun <command> [options]
@@ -29,14 +32,35 @@ const usage =
     \\                           what was there; <dir> is relative to the worktree
     \\                           root and must be ignored by git. Exits 115 when the
     \\                           clone failed
+    \\  xcodebuild <arg>...      Run xcodebuild as if it were called directly, but in a
+    \\                           warm build slot where it can be: a -derivedDataPath of
+    \\                           the caller's own is taken off the call, and once a build
+    \\                           succeeds the slot's Build/Products is cloned into that
+    \\                           folder, or else into the one Xcode keeps for the project.
+    \\                           Calls that only ask (-showBuildSettings, -list, -version,
+    \\                           ...), a clean, a call outside a git repository and one
+    \\                           pfxrun build would refuse run /usr/bin/xcodebuild
+    \\                           directly. Exits with xcodebuild's code; 115 when the
+    \\                           products could not be cloned
+    \\  shim install             Write a script named xcodebuild that runs `pfxrun
+    \\                           xcodebuild`, for a tool that finds it first on its PATH.
+    \\                           Changes no PATH and no shell file; safe to run twice
+    \\    --dir <dir>            the script's folder (default ~/.local/share/pfxrun/shim)
+    \\    --json                 print {"dir", "path", "outcome"}
+    \\  shim remove              Delete that script, and only if pfxrun wrote it
+    \\    --dir <dir>            the script's folder (default ~/.local/share/pfxrun/shim)
+    \\    --json                 print {"dir", "path", "outcome"}
     \\  sim --config <file>      Get an app onto an iOS simulator and launch it: pick or
     \\                           create the app's simulator, take the app from its GitHub
-    \\                           release (or build it in a slot), boot, install, answer
-    \\                           privacy prompts, write preferences, launch. Prints the
-    \\                           simulator's UDID on stdout and progress on stderr.
-    \\                           Exits 116-125 on its own failures (see the README)
+    \\                           release (or build it in a slot, or take a local one),
+    \\                           boot, install, answer privacy prompts, write preferences,
+    \\                           launch. Prints the simulator's UDID on stdout and
+    \\                           progress on stderr. Exits 116-125 on its own failures
+    \\                           (see the README)
     \\    --build                build the app from its checkout in a build slot instead
     \\                           of downloading its release
+    \\    --app <path>           install this app instead of downloading its release: a
+    \\                           .app folder, or a .zip, .tar.gz or .tgz holding one
     \\    --checkout <dir>       the checkout --build builds (default: the one around
     \\                           the current folder)
     \\    --build-setting <K=V>  pass K=V to the build's xcodebuild; repeatable
@@ -52,9 +76,12 @@ const usage =
     \\    --events               print progress as NDJSON events on stderr
     \\  slots                    The repository's build slots: which are busy, who holds
     \\                           them, and what each built last
+    \\    --size                 measure each slot and their shared compilation cache
+    \\                           (takes seconds per slot of a large app)
     \\    --json                 print the slots instead of a table
     \\  slots remove <n>...|--all
-    \\                           Remove build slots; a busy one is left alone
+    \\                           Remove build slots; a busy one is left alone. --all also
+    \\                           removes their shared compilation cache
     \\    --dry-run              say which would go
     \\    -y, --yes              go ahead — without it (or --dry-run) nothing is removed
     \\    --json                 print what was (or would be) removed
@@ -123,6 +150,12 @@ pub fn main(init: std.process.Init) !void {
         app.ui.err.flush() catch {};
         std.process.exit(status);
     }
+    if (args.len > 1 and eq(args[1], "xcodebuild")) {
+        const status = xcodebuildCommand(app, args[2..]);
+        app.ui.flush();
+        app.ui.err.flush() catch {};
+        std.process.exit(status);
+    }
     if (args.len > 1 and eq(args[1], "sim")) {
         const status = simCommand(app, args[2..]);
         app.ui.flush();
@@ -152,10 +185,11 @@ fn dispatch(app: app_mod.App, args: []const []const u8) !void {
         return;
     }
     if (eq(first, "-V") or eq(first, "--version")) {
-        app.ui.info("{s}", .{version});
+        if (build_options.commit) |commit| app.ui.info("{s}+{s}", .{ version, commit }) else app.ui.info("{s}", .{version});
         return;
     }
     if (eq(first, "slots")) return slotsCommand(app, args[1..]);
+    if (eq(first, "shim")) return shim_cmd.run(app, try shimOpts(args[1..]));
     if (eq(first, "prepare")) return prepare_cmd.run(app, try prepareOpts(args[1..]));
     if (eq(first, "forget")) return forget_cmd.run(app, try forgetOpts(app.gpa, args[1..]));
     if (std.mem.startsWith(u8, first, "-")) return error.UnknownOption;
@@ -181,6 +215,8 @@ fn slotsOpts(gpa: std.mem.Allocator, args: []const []const u8) !slots_cmd.Opts {
         const arg = args[i];
         if (eq(arg, "--json")) {
             opts.json = true;
+        } else if (!opts.remove and !opts.orphans and eq(arg, "--size")) {
+            opts.size = true;
         } else if (opts.remove and eq(arg, "--all")) {
             opts.all = true;
         } else if (opts.remove and eq(arg, "--orphans")) {
@@ -248,6 +284,27 @@ fn forgetOpts(gpa: std.mem.Allocator, args: []const []const u8) !forget_cmd.Opts
     if (words.items.len != 1) return error.ConflictingForget;
     opts.worktree = words.items[0];
     return opts;
+}
+
+fn shimOpts(args: []const []const u8) !shim_cmd.Opts {
+    if (args.len == 0) return error.ShimAction;
+    var opts: shim_cmd.Opts = .{ .action = std.meta.stringToEnum(shim_cmd.Action, args[0]) orelse return error.ShimAction };
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (eq(arg, "--json")) {
+            opts.json = true;
+        } else if (eq(arg, "--dir")) {
+            if (i + 1 >= args.len or std.mem.startsWith(u8, args[i + 1], "-")) return error.MissingDir;
+            i += 1;
+            opts.dir = args[i];
+        } else return error.UnknownOption;
+    }
+    return opts;
+}
+
+fn xcodebuildCommand(app: app_mod.App, args: []const []const u8) u8 {
+    return xcodebuild_cmd.run(app, .{ .args = args });
 }
 
 fn buildCommand(app: app_mod.App, args: []const []const u8) u8 {
@@ -335,6 +392,8 @@ fn simOptsOrFail(gpa: std.mem.Allocator, args: []const []const u8) std.mem.Alloc
             const value = args[i];
             if (eq(arg, "--config")) {
                 opts.config = value;
+            } else if (eq(arg, "--app")) {
+                opts.app = value;
             } else if (eq(arg, "--instance")) {
                 opts.instance = value;
             } else if (eq(arg, "--udid")) {
@@ -366,6 +425,7 @@ fn simOptsOrFail(gpa: std.mem.Allocator, args: []const []const u8) std.mem.Alloc
 
 const sim_value_flags = [_][2][]const u8{
     .{ "--config", "file" },
+    .{ "--app", "path" },
     .{ "--instance", "label" },
     .{ "--udid", "udid" },
     .{ "--checkout", "dir" },
@@ -484,7 +544,38 @@ test "forget takes one worktree, with its branch when it is gone, or --orphans w
     try std.testing.expectError(error.ConflictingForget, forgetOpts(arena, &.{"--yes"}));
 }
 
-test "the version is a plain semantic version" {
+test "pfxrun sim reads --app's path as the app to install, and --app without a path is refused rather than taking the next flag for one" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const given = simOpts(arena, &.{ "--config", "acme.json", "--app", "/Users/me/src/app/Acme.zip", "--json" });
+    try std.testing.expectEqualStrings("/Users/me/src/app/Acme.zip", given.opts.app.?);
+    try std.testing.expectEqualStrings("acme.json", given.opts.config.?);
+    try std.testing.expect(given.opts.json and !given.opts.build);
+
+    const missing = simOpts(arena, &.{ "--config", "acme.json", "--app", "--json" });
+    try std.testing.expect(std.mem.indexOf(u8, missing.wrong, "--app <path>") != null);
+}
+
+test "shim takes install or remove, with a folder and --json, and nothing else" {
+    const installed = try shimOpts(&.{ "install", "--dir", "/Users/me/bin", "--json" });
+    try std.testing.expectEqual(shim_cmd.Action.install, installed.action);
+    try std.testing.expectEqualStrings("/Users/me/bin", installed.dir.?);
+    try std.testing.expect(installed.json);
+
+    const removed = try shimOpts(&.{"remove"});
+    try std.testing.expectEqual(shim_cmd.Action.remove, removed.action);
+    try std.testing.expect(removed.dir == null and !removed.json);
+
+    try std.testing.expectError(error.ShimAction, shimOpts(&.{}));
+    try std.testing.expectError(error.ShimAction, shimOpts(&.{"--dir"}));
+    try std.testing.expectError(error.MissingDir, shimOpts(&.{ "install", "--dir" }));
+    try std.testing.expectError(error.MissingDir, shimOpts(&.{ "install", "--dir", "--json" }));
+    try std.testing.expectError(error.UnknownOption, shimOpts(&.{ "install", "--yes" }));
+}
+
+test "the version comes from build.zig.zon as a plain semantic version, which the release tag is named after" {
     var parts = std.mem.splitScalar(u8, version, '.');
     var count: usize = 0;
     while (parts.next()) |part| : (count += 1) _ = try std.fmt.parseInt(u32, part, 10);
@@ -502,8 +593,10 @@ test {
     _ = @import("commands/build.zig");
     _ = @import("commands/forget.zig");
     _ = @import("commands/prepare.zig");
+    _ = @import("commands/shim.zig");
     _ = @import("commands/sim.zig");
     _ = @import("commands/slots.zig");
+    _ = @import("commands/xcodebuild.zig");
     _ = @import("sim/config.zig");
     _ = @import("sim/defaults.zig");
     _ = @import("sim/devices.zig");
@@ -538,6 +631,8 @@ fn describe(err: anyerror) []const u8 {
         error.ConflictingTargets => "`pfxrun slots remove` takes slot numbers, --all or --orphans — one of them.",
         error.OneWorktree => "`pfxrun prepare` takes one worktree.",
         error.MissingBranch => "--branch needs the branch's name: `pfxrun forget <worktree> --branch <name>`.",
+        error.ShimAction => "`pfxrun shim` takes install or remove: `pfxrun shim install [--dir <dir>]`.",
+        error.MissingDir => "--dir needs a folder: `pfxrun shim install --dir <dir>`.",
         error.ConflictingForget => "`pfxrun forget` takes one worktree (with --branch when it is gone), or --orphans with the folders or simulators to remove.",
         else => @errorName(err),
     };

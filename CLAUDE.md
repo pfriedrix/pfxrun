@@ -4,7 +4,8 @@ Working notes for an agent editing this repo. `README.md` is the user-facing man
 each command does and why it behaves that way lives there, and is not repeated here.
 
 `pfxrun` is a single Zig binary, macOS only, pinned to **Zig 0.17.1**. It shells out to `git`
-and `du`, `sim` to `xcrun`, `gh`, `tar`, `plutil` and `sqlite3`, and `prepare` and `forget` to
+and `du`, `sim` to `xcrun`, `tar`, `plutil`, `sqlite3` and (for a release app) `gh`, `xcodebuild`
+to `/usr/bin/xcodebuild`, and `prepare` and `forget` to
 `defaults`, `plutil` and `xcrun`; everything else is the Zig standard library and libc
 (`clonefile`, `flock`).
 
@@ -30,15 +31,25 @@ you that `pfxrun` still builds — run `zig build` too. That is exactly what
 with Zig pinned to `0.17.1`. Bumping the Zig version means editing the pin in that workflow
 **and** README's Build section — both are commented as having to match.
 
-A push to `master` also makes the release build and its `publish` job replaces
-`pfxrun.tar.gz` on the `latest` prerelease, which `install.sh` downloads through `gh`. Two
-things there look tidier the wrong way. The build takes `-Dcpu=apple_m1`, not
+The version lives once, in `build.zig.zon`: `build.zig` imports it and hands it to the binary
+through build options, with an optional `-Dcommit` that `--version` prints as `0.2.0+abc123def`.
+A push to `master` makes the release build; its `publish` job replaces `pfxrun.tar.gz` and
+`pfxrun.tar.gz.sha256` on the `latest` prerelease (`install.sh --edge`), and when the zon version
+has no `v<version>` release yet, publishes that stable release too. So a version bump in a merged
+PR is the release, and a PR that should not release leaves the version alone. The `homebrew` job
+then rewrites `Formula/pfxrun.rb` in `pfriedrix/homebrew-tap` and commits only a change, through
+the `TAP_DEPLOY_KEY` secret (a write deploy key of that repository); rotating the key means a new
+deploy key there and the secret here.
+
+Things there that look tidier the wrong way. The build takes `-Dcpu=apple_m1`, not
 `-Dtarget=aarch64-macos` as a Zig cross build usually would: a non-native target finds no SDK
-to link libc against. And `install.sh` runs as `… | bash`, so bash reads the script from the
-same stdin its commands inherit: every `gh` call in it takes `< /dev/null`, or the first one
-that reads stdin swallows the rest of the script. The binary lands by `mv` from a staging
-folder in the same directory, never by extracting over it: a signed Mach-O rewritten in place
-is killed at its next launch.
+to link libc against. `install.sh` runs as `curl … | bash`, so bash reads the script from the
+same stdin its commands inherit: every command in it that could read stdin takes `< /dev/null`,
+or the first one that does swallows the rest of the script. It downloads with `curl`, never a
+browser's way: `curl` sets no quarantine attribute, so the unsigned binary runs. The binary lands
+by `mv` from a staging folder in the same directory, never by extracting over it: a signed Mach-O
+rewritten in place is killed at its next launch. `PFXRUN_RELEASES` points `install.sh` at another
+base URL, `file://` included, which is how to try it without a release.
 
 Never try a change against the real slot root: every manual run sets `PFXRUN_SLOTS` to a
 scratch folder.
@@ -62,8 +73,9 @@ A subcommand is wired in three places, and a change to its flags usually touches
 3. `Opts` plus `pub fn run(app, opts)` in `src/commands/<name>.zig`.
 
 `dispatch` in `src/main.zig` maps the first argument to those functions. Every action is
-named explicitly — there is no default command and no magic dispatch. `build` and `sim` are
-taken before `dispatch`, because they exit with their own codes rather than 0 or 1.
+named explicitly — there is no default command and no magic dispatch. `build`, `sim` and
+`xcodebuild` are taken before `dispatch`, because they exit with their own codes rather than 0
+or 1. The shim reaches pfxrun as `pfxrun xcodebuild …`, never by the name it was invoked under.
 
 `app.App` (`src/app.zig`) is the context every command takes by value: `gpa`, `io`,
 `environ`, `ui`. There are no globals and nothing reads the environment directly — go
@@ -190,6 +202,20 @@ Do not "simplify" `build.zig`'s separate `test_mod`: reusing the executable's mo
   steps) and a `ui.failure` sink (a refusal's reason comes back as text), so none of `build`'s
   own lines land in `sim`'s JSON or events. `build`'s exit code comes back as `sim`'s when the
   build refused; a failed `xcodebuild` is `120`.
+- **`pfxrun xcodebuild` runs `/usr/bin/xcodebuild` by its absolute path, never through `PATH`.**
+  The shim `pfxrun shim install` writes is an `xcodebuild` on `PATH`, so a lookup finds the shim and
+  pfxrun calls itself without end. Tests pass a fake through `Opts.xcodebuild`.
+- **xcodebuild takes `-derivedDataPath` only beside `-scheme`, `-testProductsPath` or `-xctestrun`.**
+  Without them it builds targets into the project's own `build` folder and fails when given one, so
+  `args.takesDerivedDataPath` sends such a call around the slot. Checked against a real Xcode, as was
+  where a direct `xcodebuild -showBuildSettings` looks for products: `<root>/<packages.folderName>`,
+  or `<setting>/<stem>` with a workspace-relative setting, both from `packages.place`. That is where
+  `pfxrun xcodebuild` clones them; a folder computed any other way leaves the app where no tool looks.
+- **A slot's xcodebuild compiles into the repository's shared cache.** `args.withSharedCache`
+  adds `COMPILATION_CACHE_CAS_PATH=<repo folder>/CompilationCache.noindex` before the trailing
+  `-derivedDataPath`, unless the caller names its own. The path is part of every compile command
+  of a project with caching on, so moving or renaming it recompiles every slot once; and
+  `slots remove --all` takes it only when no slot is busy, because a build writes into it.
 - **Exit codes 101–125 are a contract.** Callers that forward to pfxrun tell its own failure
   from the command's by them, so a number keeps its meaning. A new failure gets a new number,
   never a reused one.

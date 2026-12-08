@@ -47,15 +47,19 @@ jobs:
       - name: zig build
         run: zig build
 
-      # What install.sh downloads. `-Dcpu=apple_m1`, not
+      # What install.sh and the Homebrew formula download. `-Dcpu=apple_m1`, not
       # `-Dtarget=aarch64-macos`: a cross target finds no SDK to link libc
       # against. The M1 baseline keeps the binary off any newer CPU features the
-      # runner happens to have.
+      # runner happens to have. The version comes from build.zig.zon; the
+      # commit rides along as build metadata, so `pfxrun --version` names it.
       - name: Release build
         if: github.event_name == 'push'
         run: |
-          zig build -Doptimize=ReleaseFast -Dcpu=apple_m1 --prefix zig-out-release
+          zig build -Doptimize=ReleaseFast -Dcpu=apple_m1 -Dcommit="${GITHUB_SHA::9}" --prefix zig-out-release
           tar -czf pfxrun.tar.gz -C zig-out-release/bin pfxrun
+          shasum -a 256 pfxrun.tar.gz > pfxrun.tar.gz.sha256
+          sed -n 's/^ *\.version = "\(.*\)",$/\1/p' build.zig.zon > version.txt
+          test -s version.txt || { echo "build.zig.zon names no version"; exit 1; }
 
       - name: Smoke-test the unpacked release
         if: github.event_name == 'push'
@@ -65,19 +69,27 @@ jobs:
           tar -xzf pfxrun.tar.gz -C "$unpacked"
           header="$(od -An -tx1 -N8 "$unpacked/pfxrun" | tr -d ' \n')"
           test "$header" = "cffaedfe0c000001" || { echo "pfxrun is not an arm64 Mach-O executable: $header"; exit 1; }
-          "$unpacked/pfxrun" --version
+          printed="$("$unpacked/pfxrun" --version)"
+          expected="$(cat version.txt)+${GITHUB_SHA::9}"
+          test "$printed" = "$expected" || { echo "pfxrun --version printed $printed, expected $expected"; exit 1; }
 
       - name: Keep the archive for publishing
         if: github.event_name == 'push'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pfxrun
-          path: pfxrun.tar.gz
+          path: |
+            pfxrun.tar.gz
+            pfxrun.tar.gz.sha256
+            version.txt
           retention-days: 1
 
-  # Every green push to master replaces the asset on the `latest` prerelease,
-  # which install.sh downloads. The asset's label names the commit, because the
-  # `latest` tag itself stays where the release was first created.
+  # Two channels. Every green push to master replaces the assets on the `latest`
+  # prerelease (`install.sh --edge`); the asset's label names the commit,
+  # because the `latest` tag itself stays where the release was first created.
+  # A push whose build.zig.zon version has no `v<version>` release yet also
+  # publishes that stable release, which `install.sh` and Homebrew install:
+  # bumping the version in a merged pull request is what releases it.
   publish:
     name: Publish
     needs: test
@@ -89,15 +101,92 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
 
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: pfxrun
 
+      - id: version
+        run: echo "version=$(cat version.txt)" >> "$GITHUB_OUTPUT"
+
       - name: Publish to the latest prerelease
         run: |
           gh release view latest > /dev/null 2>&1 \
-            || gh release create latest --prerelease --target "$GITHUB_SHA" --title "pfxrun latest" --notes "pfxrun for a Mac with Apple Silicon, built from master. The asset's label names the commit. Install or update: gh api -H 'Accept: application/vnd.github.raw' repos/$GH_REPO/contents/install.sh | bash" \
+            || gh release create latest --prerelease --target "$GITHUB_SHA" --title "pfxrun latest" --notes "pfxrun for a Mac with Apple Silicon, built from master. The asset's label names the commit. Install or update: curl -fsSL https://raw.githubusercontent.com/$GH_REPO/master/install.sh | bash -s -- --edge" \
             || gh release view latest > /dev/null
-          gh release upload latest "pfxrun.tar.gz#pfxrun (${GITHUB_SHA::9})" --clobber
+          gh release upload latest "pfxrun.tar.gz#pfxrun (${GITHUB_SHA::9})" pfxrun.tar.gz.sha256 --clobber
+
+      - name: Publish the stable release when the version is new
+        run: |
+          tag="v${{ steps.version.outputs.version }}"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "$tag is already released."
+            exit 0
+          fi
+          gh release create "$tag" pfxrun.tar.gz pfxrun.tar.gz.sha256 --target "$GITHUB_SHA" --latest \
+            --title "pfxrun ${{ steps.version.outputs.version }}" \
+            --notes "pfxrun for a Mac with Apple Silicon. Install: \`brew install pfriedrix/tap/pfxrun\`, or \`curl -fsSL https://raw.githubusercontent.com/$GH_REPO/master/install.sh | bash\`."
+
+  # The formula in pfriedrix/homebrew-tap points at the stable release and its
+  # checksum. It is rewritten on every push and committed only when it
+  # changed, so a run cancelled between the release and this job is repaired
+  # by the next push. TAP_DEPLOY_KEY is a write deploy key of that repository.
+  homebrew:
+    name: Homebrew formula
+    needs: publish
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.publish.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pfriedrix/homebrew-tap
+          ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
+          path: tap
+
+      - name: Write the formula for the stable release
+        run: |
+          gh release download "v$VERSION" -p pfxrun.tar.gz.sha256 -D "$RUNNER_TEMP"
+          sha="$(cut -d' ' -f1 "$RUNNER_TEMP/pfxrun.tar.gz.sha256")"
+          mkdir -p tap/Formula
+          cat > tap/Formula/pfxrun.rb <<FORMULA
+          class Pfxrun < Formula
+            desc "Warm Xcode build slots for git worktrees, and an iOS simulator per branch"
+            homepage "https://github.com/$GH_REPO"
+            url "https://github.com/$GH_REPO/releases/download/v$VERSION/pfxrun.tar.gz"
+            version "$VERSION"
+            sha256 "$sha"
+            license "MIT"
+
+            depends_on arch: :arm64
+            depends_on :macos
+
+            def install
+              bin.install "pfxrun"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/pfxrun --version")
+            end
+          end
+          FORMULA
+
+      - name: Commit the formula when it changed
+        working-directory: tap
+        run: |
+          git add Formula/pfxrun.rb
+          if git diff --cached --quiet; then
+            echo "The formula already names v$VERSION."
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "pfxrun $VERSION"
+          git push -q origin HEAD

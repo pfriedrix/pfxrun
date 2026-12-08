@@ -15,11 +15,95 @@ pfxrun: slot 1: synced 3 changed files in 148ms
 pfxrun: slot 1: xcodebuild exited 0 after 22.2s
 ```
 
-`pfxrun sim` then gets the app onto its own iOS simulator and launches it: a simulator per branch, cloned from a slimmed template, with the released app or one built in a slot, and the privacy answers and preferences a caller asks for.
+`pfxrun sim` then gets the app onto its own iOS simulator and launches it: a simulator per branch, cloned from a slimmed template, with the released app, a build from a slot or an `.app` you already have, and the privacy answers and preferences a caller asks for.
 
 `pfxrun prepare` and `pfxrun forget` look after a worktree's Xcode state at both ends of its life: a new worktree gets the main checkout's resolved Swift packages as an APFS clone, and a worktree on its way out takes its DerivedData and its branch's simulators with it.
 
-A single small binary with no runtime, for macOS. It shells out to `git` and `du`, `pfxrun sim` to `xcrun`, `gh`, `tar`, `plutil` and `sqlite3`, and `pfxrun prepare` and `forget` to `defaults`, `plutil` and `xcrun`; everything else is the Zig standard library.
+A single small binary with no runtime, for macOS. It shells out to `git` and `du`, `pfxrun sim` to `xcrun`, `tar`, `plutil` and `sqlite3` (and `gh` for an app from a GitHub release), and `pfxrun prepare` and `forget` to `defaults`, `plutil` and `xcrun`; everything else is the Zig standard library.
+
+## Is it for you?
+
+pfxrun is for someone who keeps several git worktrees of one Xcode project at once, by hand or because coding agents work in parallel, and wants each of them to build and run like the main checkout does.
+
+| You | What helps |
+|---|---|
+| build from the terminal, a script, a git hook or a coding agent | [`pfxrun build`](#pfxrun-build): a warm build from any worktree |
+| use a tool that runs plain `xcodebuild` (an editor extension, fastlane) | [`pfxrun xcodebuild`](#pfxrun-xcodebuild-and-the-shim) through the shim, which you turn on yourself |
+| build from the Xcode window | [`pfxrun prepare`](#pfxrun-prepare) and [`pfxrun forget`](#pfxrun-forget): a new worktree's packages in a second, the gigabytes back when it goes. The Xcode window itself never builds in a slot |
+| run the app on a simulator from a script, a test runner or an agent | [`pfxrun sim`](#pfxrun-sim): a simulator per branch, with the app from a release, a file or a build |
+| work in one checkout, without worktrees | nothing here: Xcode's own incremental build already serves one checkout |
+
+It needs a Mac with Apple Silicon, Xcode and git. A slot costs disk: see [What it costs](#what-it-costs).
+
+## Install
+
+With Homebrew:
+
+```sh
+brew install pfriedrix/tap/pfxrun
+```
+
+Or without it:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/pfriedrix/pfxrun/master/install.sh | bash
+```
+
+- `install.sh` puts the binary into `~/.local/libexec/pfxrun`, links `~/bin/pfxrun` to it, and adds `~/bin` to `PATH` if it is not there yet. It checks the download against the release's SHA-256 first and installs nothing when they differ.
+- Running it again updates; `brew upgrade pfxrun` does the same for Homebrew.
+- `| bash -s -- v0.2.0` installs that version, and `| bash -s -- --edge` the latest build of `master`.
+- When another `pfxrun` comes earlier on `PATH` (Homebrew's, or a checkout's `zig-out`), the script names it and leaves it alone, and that one keeps answering until it goes.
+- Releases are built for Apple Silicon on macOS 15 and run on that macOS or later. macOS 26 is the last release for Intel Macs, so there is no Intel binary; on one, [build from source](#build).
+- Download with `curl` or Homebrew, not a browser: a browser marks the file as quarantined, and macOS will not run an unsigned binary marked so.
+
+## Quick start
+
+From a repository with an Xcode project, scheme `App`:
+
+```sh
+cd /Users/me/src/app
+git worktree add ../app.worktrees/fix-login -b fix-login
+pfxrun prepare ../app.worktrees/fix-login       # Swift packages cloned from this checkout
+
+cd ../app.worktrees/fix-login
+pfxrun build -- xcodebuild -scheme App -destination 'generic/platform=iOS Simulator' build
+# edit, build again: only what changed compiles
+
+cd /Users/me/src/app
+pfxrun forget ../app.worktrees/fix-login --yes  # its DerivedData and simulators
+git worktree remove ../app.worktrees/fix-login
+```
+
+The first `pfxrun build` in a repository fills slot 1 the way any first build does; from then on every worktree of the repository starts warm. To see the app as well, write [a config](#pfxrun-sim) and run `pfxrun sim --config acme.json --build`.
+
+## Use it from
+
+- **A Makefile or justfile**, so everyone runs the same command:
+
+  ```make
+  build:
+  	pfxrun build -- xcodebuild -scheme App -destination 'generic/platform=iOS Simulator' build
+  test:
+  	pfxrun build -- xcodebuild -scheme App -destination 'platform=iOS Simulator,name=iPhone 17 Pro' test
+  ```
+
+- **A git hook**, where a cold build would make every commit wait. In `.git/hooks/pre-commit`:
+
+  ```sh
+  pfxrun build -- swift build --package-path Packages/Core
+  ```
+
+- **A coding agent**, with a line in its instructions (`CLAUDE.md`, `AGENTS.md`):
+
+  > Build and test with `pfxrun build -- xcodebuild …`, never plain `xcodebuild`, and pass no `-derivedDataPath`: the slot keeps its own. To see the app, run `pfxrun sim --config acme.json --build`.
+
+- **A VS Code task** in `.vscode/tasks.json`:
+
+  ```json
+  { "label": "Build (warm)", "type": "shell", "command": "pfxrun build -- xcodebuild -scheme App -destination 'generic/platform=iOS Simulator' build", "problemMatcher": [] }
+  ```
+
+- **A tool that runs `xcodebuild` itself** (an editor extension, fastlane): put [the shim](#pfxrun-xcodebuild-and-the-shim) first on that tool's `PATH`.
 
 ## What it saves
 
@@ -56,18 +140,8 @@ Before, every branch got a simulator created from scratch, which booted cold in 
 
 ### What it costs
 
-- **Disk.** A slot is a full mirror of the checkout with its own build data: three slots of that app take about 70 GB. `pfxrun slots remove` and `pfxrun slots remove --orphans` give it back.
+- **Disk.** A slot is a checkout of the repository plus its own build data, so it takes about what a worktree's DerivedData takes, and more when the project turns on Xcode's compilation cache. On the app above a slot held about 30 GB, half of it that cache, before the slots shared one. The repository's slots now share [one compilation cache](#pfxrun-build). A slot is made only when builds overlap, so builds one at a time use one slot; `slots` in [the settings](#settings) caps them, `{"slots": 1}` on a small disk. `pfxrun slots --size` says what they take, and `pfxrun slots remove` and `pfxrun slots remove --orphans` give it back. Without pfxrun, every worktree that builds grows a DerivedData of its own; with it, the slots stay as many however many worktrees there are.
 - **A slot is tied to its path.** Build records name absolute paths, so a slot moved to another folder rebuilds most of the project once.
-
-## Install
-
-Every green push to `master` publishes `pfxrun` to this repository's `latest` prerelease, built for a Mac with Apple Silicon on the CI's macOS 15 runner, so it runs on that macOS or later. The first time: `brew install gh` and `gh auth login`. After that it is one command, which also updates to the latest build:
-
-```sh
-gh api -H 'Accept: application/vnd.github.raw' repos/pfriedrix/pfxrun/contents/install.sh | bash
-```
-
-It puts the binary into `~/.local/libexec/pfxrun`, links `~/bin/pfxrun` to it, and adds `~/bin` to `PATH` if it is not there yet. When another `pfxrun` comes earlier on `PATH` (a symlink to a checkout's `zig-out`, say), the script names it and leaves it alone, and that one keeps answering until it goes. The release's asset label names the commit it was built from, and the script prints it. Download through `gh`, not a browser: a browser marks the file as quarantined, and macOS will not run an unsigned binary marked so.
 
 ## Build
 
@@ -84,20 +158,22 @@ zig build test --summary all        # unit tests
 zig build run -- slots              # run without installing
 ```
 
-`.github/workflows/ci.yml` runs the tests and the build on every pull request into `master`. It pins the Zig version and the runner image on purpose, so the gate only goes red because of a change in this repository; both pins are one-line bumps, and the Zig pin has to match this section. On a push to `master`, once both pass, it also makes the release build (`ReleaseFast`, for the M1 baseline CPU) and publishes it to `latest` for [`install.sh`](#install).
+`.github/workflows/ci.yml` runs the tests and the build on every pull request into `master`. It pins the Zig version and the runner image on purpose, so the gate only goes red because of a change in this repository; both pins are one-line bumps, and the Zig pin has to match this section. On a push to `master`, once both pass, it also makes the release build (`ReleaseFast`, for the M1 baseline CPU, with the commit in `--version`) and publishes it to the `latest` prerelease (`install.sh --edge`). When the version in `build.zig.zon` has no `v<version>` release yet, the same push publishes it as the stable release and updates the formula in [pfriedrix/homebrew-tap](https://github.com/pfriedrix/homebrew-tap): bumping the version in a merged pull request is what releases it.
 
 ## Usage
 
 ```
 pfxrun build [--products <dir>] -- <command>...
-pfxrun sim --config <file> [--build] [--fresh] [--instance <label> | --udid <udid>] [--defaults <file>] [--privacy <service>=<answer>]... [--json] [--events]
-pfxrun slots [--json]
+pfxrun sim --config <file> [--build | --app <path>] [--fresh] [--instance <label> | --udid <udid>] [--defaults <file>] [--privacy <service>=<answer>]... [--json] [--events]
+pfxrun slots [--size] [--json]
 pfxrun slots remove <n>...|--all [--dry-run|-y] [--json]
 pfxrun slots orphans [--json]
 pfxrun slots remove --orphans [<path>...] [--dry-run|-y] [--json]
 pfxrun prepare <worktree> [--json]
 pfxrun forget <worktree> [--branch <name>] [--dry-run|-y] [--json]
 pfxrun forget --orphans [<path>|<udid>...] [--dry-run|-y] [--json]
+pfxrun xcodebuild <argument>...
+pfxrun shim install|remove [--dir <dir>] [--json]
 pfxrun --help | --version
 ```
 
@@ -131,13 +207,15 @@ pfxrun: slot 1: build products cloned into /Users/me/src/app.worktrees/fix-login
 
 **The environment is part of the build plan.** Xcode hashes the environment into it, so a variable that differs per terminal or per agent session re-plans the build in each. The command runs without git's repository variables (a hook exports `GIT_DIR`), without terminal and session variables (`OLDPWD`, `TERM_SESSION_ID`, `TMUX`, `CLAUDE_*`, `CLAUDECODE`, `ZMX_*`, `GHOSTTY_*`, …), with `PWD` set to its folder in the slot and `PFXRUN_SLOT_DERIVED_DATA` to the slot's build data.
 
-**Builds inside a build.** A `pfxrun build` started by a command already running in a slot (it sees `PFXRUN_SLOT_DERIVED_DATA`), or started from a folder inside the slot root, runs in place, in that slot, instead of taking a second one; an `xcodebuild` started by a command in a slot gets that slot's `-derivedDataPath`. `xcodebuild -version` and the other calls that need no project run directly, without a slot.
+**One compilation cache per repository.** An `xcodebuild` in a slot also gets `COMPILATION_CACHE_CAS_PATH` pointed at `CompilationCache.noindex` beside the repository's slots, unless the command names its own. For a project that turns on Xcode's compilation caching (`COMPILATION_CACHE_ENABLE_CACHING`), every slot then reads and writes one cache instead of keeping its own: a slot's first build replays what another slot already compiled, and the cache is held once rather than once per slot. Measured on a public Swift package built at two paths with caching on: the second build took 14 s instead of 32 s, and the two builds took 12% less disk together. Two builds at once write into it safely. A project without caching ignores the setting.
+
+**Builds inside a build.** A `pfxrun build` started by a command already running in a slot (it sees `PFXRUN_SLOT_DERIVED_DATA`), or started from a folder inside the slot root, runs in place, in that slot, instead of taking a second one, and an `xcodebuild` it runs gets that slot's `-derivedDataPath`. So does a plain `xcodebuild` when [the shim](#pfxrun-xcodebuild-and-the-shim) is on `PATH`; without it, an `xcodebuild` a build script runs is not pfxrun's to see. `xcodebuild -version` and the other calls that need no project run directly, without a slot.
 
 **Waiting.** One command per slot, and `slotJobs` commands at once on the machine across every repository. A waiting build prints who holds each slot, then a line a minute, and gives up after `slotWait` seconds. A slot is taken with `flock`: the lock goes with the process that held it, so a crashed build never leaves one stuck.
 
 **What it does not do.** Files the command writes into the slot's source — an updated `Package.resolved` — are named on stderr, not copied back; the next mirror puts the worktree's version back. Inputs outside the repository (`../Shared`) are not mirrored. The Xcode window does not build in a slot.
 
-**Disk.** About one DerivedData per slot, three slots by default, however many worktrees there are. The checkout in a slot is cheap: unchanged files are never rewritten, and a changed one is an APFS clone.
+**Disk.** About one DerivedData per slot, plus the shared compilation cache, however many worktrees there are. A slot is made only when a build finds every existing one busy, so builds that never overlap use one; `slots` (3 by default) is the most there will be. The checkout in a slot is cheap: unchanged files are never rewritten, and a changed one is an APFS clone. `pfxrun slots --size` says what they take.
 
 ### Exit codes and output
 
@@ -180,13 +258,29 @@ slot 3  free  never built
       "holder": { "pid": 4242, "worktree": "/Users/me/src/app.worktrees/fix-login", "label": "xcodebuild -project Acme.xcodeproj -scheme App", "since": 1767225600 },
       "last_worktree": "/Users/me/src/app",
       "head": "3f2c1a9e5d7b40c2a1f8e6d9c0b3a2f1e4d5c6b7",
-      "used_at": 1767225000
+      "used_at": 1767225000,
+      "bytes": null
     }
-  ]
+  ],
+  "cache": "/Users/me/Library/Developer/pfxrun/slots/app-1a2b3c4d/CompilationCache.noindex",
+  "cache_bytes": null,
+  "total_bytes": null
 }
 ```
 
-`pfxrun slots remove <n>…` removes the numbered slots, `--all` every slot of the repository. Nothing goes without `--yes`; `--dry-run` says which would. A slot a build holds is left alone and named. `--json` answers `{"dry_run", "removed": [n…], "busy": [n…]}`.
+`cache` is the repository's [shared compilation cache](#pfxrun-build), or `null` while no build has made one.
+
+`--size` measures each slot and the shared cache with one `du`, and adds a total. It is not the default because it takes seconds per slot of a large app. In the JSON it fills `bytes`, `cache_bytes` and `total_bytes`, which stay `null` without it:
+
+```
+$ pfxrun slots --size
+slot 1  14.2 GB  free  last built /Users/me/src/app.worktrees/fix-login at 3f2c1a9e, 2m ago
+slot 2  13.8 GB  free  last built /Users/me/src/app at 9b1e7c20, 4h ago
+shared compilation cache  11.6 GB
+39.6 GB in 2 slots and their shared compilation cache.
+```
+
+`pfxrun slots remove <n>…` removes the numbered slots, `--all` every slot of the repository and their shared compilation cache. Nothing goes without `--yes`; `--dry-run` says which would. A slot a build holds is left alone and named, and then the cache stays too. `--json` answers `{"dry_run", "removed": [n…], "busy": [n…], "cache_removed"}`.
 
 A slot's checkout is a git worktree of the repository, so `git worktree list` shows it while it exists; removing a slot prunes it.
 
@@ -208,7 +302,7 @@ $ pfxrun slots orphans
 
 ### `pfxrun sim`
 
-Gets an app onto an iOS simulator and launches it, the same way every time: the app's own simulator, slimmed and reused, the released app or one built from the checkout, the privacy answers and preferences the caller asks for. It is the mechanics only. What the app should hold (which preferences, which answers) is the caller's to decide; a caller that waits for the app itself (a test runner, an agent, a script polling a port) starts once `pfxrun sim` returns.
+Gets an app onto an iOS simulator and launches it, the same way every time: the app's own simulator, slimmed and reused, the released app, one built from the checkout or one the caller already has, the privacy answers and preferences the caller asks for. It is the mechanics only. What the app should hold (which preferences, which answers) is the caller's to decide; a caller that waits for the app itself (a test runner, an agent, a script polling a port) starts once `pfxrun sim` returns.
 
 ```
 $ pfxrun sim --config acme.json --defaults defaults.json --privacy location=grant
@@ -227,7 +321,7 @@ A1B2C3D4-0000-1111-2222-333344445555
 ```
 
 ```
-pfxrun sim --config <file> [--build [--checkout <dir>] [--build-setting <NAME=VALUE>]...] [--fresh]
+pfxrun sim --config <file> [--build [--checkout <dir>] [--build-setting <NAME=VALUE>]... | --app <path>] [--fresh]
            [--instance <label> | --udid <udid>] [--defaults <file>] [--privacy <service>=<grant|revoke|reset>]...
            [--launch-env <KEY=VALUE>]... [--json] [--events]
 ```
@@ -236,6 +330,7 @@ pfxrun sim --config <file> [--build [--checkout <dir>] [--build-setting <NAME=VA
 |---|---|
 | `--config <file>` | the app's config (below); required |
 | `--build` | build the app from the checkout in a build slot instead of downloading its release |
+| `--app <path>` | install this app instead of downloading its release: a `.app` folder, or a `.zip`, `.tar.gz` or `.tgz` with the `.app` at its top level; relative to the current folder. Not with `--build` |
 | `--checkout <dir>` | the checkout `--build` builds; default: the git checkout around the current folder |
 | `--build-setting <NAME=VALUE>` | appended to the build's `xcodebuild` as `NAME=VALUE`; repeatable. A caller that stamps its build (a commit, a flag) does it here |
 | `--fresh` | uninstall the app first, so it starts with no data |
@@ -262,21 +357,25 @@ pfxrun sim --config <file> [--build [--checkout <dir>] [--build-setting <NAME=VA
 | Key | Needed | Meaning |
 |---|---|---|
 | `bundle_id` | always | the app's bundle id |
-| `app.repository`, `app.release`, `app.asset` | without `--build` | the GitHub release asset (a `.tar.gz` of the `.app`) the app is downloaded from, through `gh` |
-| `build.project`, `build.scheme` | with `--build` | what `xcodebuild` builds, in the Debug configuration; `project` is relative to the checkout |
-| `build.derived_data` | with `--build` | the products folder in the checkout the built app lands in; git has to ignore it |
+| `app.repository`, `app.release`, `app.asset` | without `--build` or `--app` | the GitHub release asset the app is downloaded from, through `gh`: a `.tar.gz`, `.tgz` or `.zip` with the `.app` at its top level (macOS's `tar` reads all three) |
+| `build.project` or `build.workspace` | with `--build`, exactly one | what `xcodebuild` builds, passed as `-project` or `-workspace`; relative to the checkout, or absolute |
+| `build.scheme` | with `--build` | the scheme `xcodebuild` builds |
+| `build.configuration` | no | the build configuration; default `Debug`. The app is taken from `Build/Products/<configuration>-iphonesimulator` |
+| `build.derived_data` | with `--build` | the products folder the built app lands in, relative to the checkout or absolute; inside the checkout, git has to ignore it |
 | `build.destination` | no | `xcodebuild`'s `-destination`; without it, the simulator the run picked |
 | `simulator.name` | always | the base of every simulator name (below) |
 | `simulator.min_ios` | always | the oldest iOS the app runs on |
+| `simulator.device` | no | a device type by its exact simctl name (`xcrun simctl list devicetypes`), such as `iPad Air 11-inch (M3)` or `iPhone 17`; without it, the newest iPhone Pro |
+| `simulator.runtime` | no | an iOS version such as `26` or `26.2`, matched against the runtime's version up to a dot: `26` takes `26.0` and `26.2`, and `26.2` never takes `26.20`; without it, any from `min_ios` |
 | `simulator.disabled_services` | no | launchd services the app does not need, kept disabled on its simulators |
 | `storekit` | no | a StoreKit configuration inside the `.app`, put where StoreKit's test session reads it, so the first launch already buys locally |
 
-A config that does not fit is refused before any command runs, with every key that is missing or of the wrong type.
+A config that does not fit is refused before any command runs, with every key that is missing or of the wrong type, a build that names both `project` and `workspace` or neither, and a `simulator.runtime` that is not an iOS version or is older than `min_ios`. With `--app`, neither `app` nor `build` is needed.
 
 **What a run does**, in order:
 
-1. **Finds the simulator.** The newest available iOS runtime from `min_ios` with the newest iPhone Pro on it. A simulator of the run's name on that runtime is reused as it is; a new one is a clone of the app's template (below). If the clone fails, the simulator is created plain and a note says why.
-2. **Gets the app.** Without `--build`, from the release: `gh release view` names the asset's digest (or, for an asset without one, its upload time), the app is downloaded and unpacked only when that changed, and kept in the cache. With `--build`, it is built in one of the repository's build slots, in-process, exactly as `pfxrun build --products <derived_data> -- xcodebuild …` would; the build's output goes to `<derived_data>/xcodebuild.log`, and a failed build ends the run with the log's error lines.
+1. **Finds the simulator.** The newest available iOS runtime from `min_ios` with the newest iPhone Pro on it, or with `simulator.device` when the config names one; with `simulator.runtime`, only a runtime of that version counts. A simulator of the run's name on that runtime and of that device type is reused as it is. One of the run's name on that runtime but of another device type is shut down, deleted and made again, with a `device_changed` note. A new one is a clone of the app's template (below). If the clone fails, the simulator is created plain and a note says why.
+2. **Gets the app.** Without `--build` or `--app`, from the release: `gh release view` names the asset's digest (or, for an asset without one, its upload time), the app is downloaded and unpacked only when that changed, and kept in the cache. With `--app`, from the path given, before any simulator is touched: a `.app` folder is installed where it is; an archive is unpacked into the cache, again only when its size or modification time changed, and the `.app` at its top level whose `CFBundleIdentifier` is `bundle_id` is installed. A `.app` folder with another bundle id is refused. With `--build`, it is built in one of the repository's build slots, in-process, exactly as `pfxrun build --products <derived_data> -- xcodebuild …` would; the build's output goes to `<derived_data>/xcodebuild.log`, and a failed build ends the run with the log's error lines.
 3. **Boots** the simulator and, unless it came from `--udid`, makes its disabled services match `disabled_services`: disables and enables what differs and reboots it once. A simulator that forgets them across the reboot gets a note, and the run goes on.
 4. **Installs** the app: places the StoreKit configuration, uninstalls first with `--fresh` (waiting up to 10 s for StoreKit to drop the old configuration, then placing it again), stops a running copy, installs, and waits until simctl lists the app.
 5. **Answers privacy prompts.** `tracking` is written into the simulator's TCC database while it is shut down, then the simulator boots and the answer is read back; nothing reboots when the database already holds the answer. Every other service goes through `simctl privacy`.
@@ -287,7 +386,7 @@ A config that does not fit is refused before any command runs, with every key th
 
 | Run | Simulator |
 |---|---|
-| without `--build` | `Acme live` |
+| without `--build` (the release or `--app`) | `Acme live` |
 | `--build` on branch `feature/acme-12` | `Acme live feature-acme-12` (every `/` becomes `-`) |
 | `--instance B` without `--build` | `Acme live: B` |
 | `--instance B` with `--build` | `Acme live feature-acme-12 B` |
@@ -301,7 +400,8 @@ A run with `--build` records `simulator.name` under the repository's main checko
 
 | Path | What |
 |---|---|
-| `<asset>/` and `<asset>.asset` | the unpacked release app and the digest or upload time it was downloaded at (`<asset>` without `.app.tar.gz`) |
+| `<asset>/` and `<asset>.asset` | the unpacked release app and the digest or upload time it was downloaded at (`<asset>` without its `.tar.gz`, `.tgz` or `.zip` and its `.app`) |
+| `local/<hash>/` and `local/<hash>.stamp` | an archive `--app` named, unpacked, and the `<size>:<modification time>` it was unpacked at (`<hash>` is the first 8 hex digits of the SHA-256 of the archive's absolute path); the archive itself is left where it is |
 | `simulator-template.lock` | held while a run looks for, makes or clones the template |
 | `products-<hash>.lock` | one per `derived_data` folder, held from the build until its app is installed, so no other run rebuilds it under the install |
 | `<udid>.preferences.plist` | the preferences being imported; deleted right after |
@@ -317,7 +417,7 @@ A run that waits for a lock, a build slot or a build permit says so: a `pfxrun:`
   "simulator": "Acme live feature-acme-12",
   "bundle_id": "com.example.acme",
   "app": "/Users/me/src/app/DerivedData/Build/Products/Debug-iphonesimulator/Acme.app",
-  "source": { "kind": "build", "commit": "3f2c1a9e5d7b40c2a1f8e6d9c0b3a2f1e4d5c6b7", "repository": null, "release": null, "asset": null, "version": null },
+  "source": { "kind": "build", "commit": "3f2c1a9e5d7b40c2a1f8e6d9c0b3a2f1e4d5c6b7", "repository": null, "release": null, "asset": null, "version": null, "path": null },
   "fresh": false,
   "pid": 4242,
   "seconds": 63.2,
@@ -325,7 +425,7 @@ A run that waits for a lock, a build slot or a build permit says so: a `pfxrun:`
 }
 ```
 
-`source.kind` is `build` (with the checkout's `commit`) or `release` (with `repository`, `release`, `asset` and the `version` it was downloaded at). `fresh` is true when the app started with no data: a new simulator, `--fresh`, or an app that was not installed. `pid` is what `simctl launch` printed, or `null`. `steps` are the steps that ran, in order, with their seconds.
+`source.kind` is `build` (with the checkout's `commit`), `release` (with `repository`, `release`, `asset` and the `version` it was downloaded at) or `local` (with `path`, the absolute path `--app` named; `app` is then that `.app` folder, or the `.app` unpacked from that archive). `fresh` is true when the app started with no data: a new simulator, `--fresh`, or an app that was not installed. `pid` is what `simctl launch` printed, or `null`. `steps` are the steps that ran, in order, with their seconds.
 
 **Events.** With `--events`, every stderr line is one JSON object:
 
@@ -334,21 +434,21 @@ A run that waits for a lock, a build slot or a build permit says so: a `pfxrun:`
 - `{"event": "note", "step", "note", "message", "values"}` for something that happened and did not stop the run; `step` is the step it happened in, or `null`.
 - `{"event": "error", "code", "message"}` last, when the run fails.
 
-Steps: `simulator`, `wait_template`, `template`, `template_shutdown`, `clone`, `release`, `download`, `unpack`, `wait_products`, `wait_slot`, `wait_permit`, `build`, `boot`, `services`, `services_reboot`, `install`, `privacy`, `tracking_reboot`, `defaults`, `launch`. Notes: `leftover_deleted`, `leftover_kept` (a gone branch's simulator simctl would not delete), `clone_failed`, `services_differ`, `defaults_retry`, `storekit_kept`, `build` (the build slot's own lines).
+Steps: `simulator`, `wait_template`, `template`, `template_shutdown`, `clone`, `release`, `download`, `unpack` (the release's asset, or an archive `--app` named, which comes before `simulator`), `wait_products`, `wait_slot`, `wait_permit`, `build`, `boot`, `services`, `services_reboot`, `install`, `privacy`, `tracking_reboot`, `defaults`, `launch`. Notes: `leftover_deleted`, `leftover_kept` (a gone branch's simulator simctl would not delete), `clone_failed`, `device_changed` (a simulator of the run's name and runtime but another device type was deleted, to be made again; `values` are `simulator`, `udid`, `from` and `to`, the old and new device type identifiers), `services_differ`, `defaults_retry`, `storekit_kept`, `build` (the build slot's own lines).
 
 **Exit codes.** 0 once the app is launched. A failure prints its reason on stderr (`✗ …`, or the `error` event), and with `--json` also `{"error": {"code", "message", "choices"}}` on stdout:
 
 | Code | `error.code` | Meaning |
 |---|---|---|
-| `101` | `usage_error` | a flag pfxrun sim does not take, a missing `--config`, a wrong `--instance`, `--instance` with `--udid`, `--checkout` or `--build-setting` without `--build`, no `HOME` |
+| `101` | `usage_error` | a flag pfxrun sim does not take, a missing `--config`, a wrong `--instance`, `--instance` with `--udid`, `--app` with `--build`, `--checkout` or `--build-setting` without `--build`, no `HOME` |
 | `102` | `not_a_repository` | `--build` outside a git checkout |
-| `103` | `tool_missing` | `xcrun`, `gh`, `git`, `tar`, `plutil` or `sqlite3` could not be started |
+| `103` | `tool_missing` | `xcrun`, `gh`, `git`, `tar`, `plutil`, `sqlite3` or `xcodebuild` could not be started |
 | `110` | `slots_busy` | `--build`: every build slot, or every build permit, stayed busy |
 | `114` | `sync_failed` | `--build`: the build slot could not be taken or mirrored |
 | `115` | `products_failed` | `--build`: the build succeeded, but its products could not be cloned into `derived_data` |
-| `116` | `config_invalid`, `defaults_invalid` | the config or the defaults file does not fit, or the checkout has no `build.project` |
-| `117` | `no_simulator` | no iOS runtime from `min_ios` with an iPhone Pro, or no simulator with the `--udid` |
-| `118` | `simulator_failed` | simctl could not list, create, boot or shut down the simulator |
+| `116` | `config_invalid`, `defaults_invalid`, `app_invalid` | the config or the defaults file does not fit, or the checkout has no `build.project` or `build.workspace`; or (`app_invalid`) `--app` names nothing, something that is neither a `.app` folder nor a `.zip`, `.tar.gz` or `.tgz`, an app with another bundle id, or an archive that does not unpack or holds no app with the bundle id at its top level |
+| `117` | `no_simulator` | no iOS runtime from `min_ios` (of the `simulator.runtime` version, when set) with an iPhone Pro (or with the `simulator.device`, when set), or no simulator with the `--udid` |
+| `118` | `simulator_failed` | simctl could not list, create, boot, shut down or delete the simulator |
 | `119` | `release_failed` | the release, its asset or its download (`gh` signed out, say) |
 | `120` | `build_failed` | the build failed, or left no app with the bundle id |
 | `121` | `install_failed` | the app did not install, or simctl never listed it |
@@ -454,6 +554,51 @@ Nothing removed — re-run with --yes to remove it.
 - Naming DerivedData folders by path, or simulators by UDID or device folder, removes only those (`pfxrun forget --orphans A1B2C3D4-0000-1111-2222-333344445555 --yes`); a name the scan did not find as an orphan is refused (`target_not_found`) with the real orphans as choices.
 - `--json` prints `{"dry_run", "derived_data_root", "scanned": {"derived_data", "simulators"}, "simulator_names", "derived_data": […], "simulators": […], "total_bytes", "reclaimed_bytes"}`, with the items shaped as above and biggest first. `scanned` counts the folders and simulators looked at (`simulators` is `null` when simctl could not list them, and `0` with no recorded name); a simulator's `repository` is `null` when several repositories recorded its name.
 
+### `pfxrun xcodebuild` and the shim
+
+`pfxrun build` makes a build warm only for a caller that types it. A tool that runs plain `xcodebuild` (an editor extension, fastlane, a script, an agent) still builds cold in the worktree's own DerivedData. `pfxrun xcodebuild <arguments>` stands in for `xcodebuild <arguments>`: the same arguments, output and exit code, but the build runs in a warm slot wherever it can. It is opt-in: nothing goes through it until you put the shim on a tool's `PATH`, and pfxrun never does that for you.
+
+```
+$ pfxrun shim install
+✓ Wrote the xcodebuild shim to /Users/me/.local/share/pfxrun/shim/xcodebuild
+A tool builds through pfxrun only where this folder comes first on its PATH. In a shell:
+  export PATH="/Users/me/.local/share/pfxrun/shim:$PATH"
+Or set it in one tool's own environment only. pfxrun changes no PATH and no shell file.
+```
+
+- The shim is a two-line script, `exec pfxrun xcodebuild "$@"`, so `pfxrun` has to be on that `PATH` as well. Put the folder first in a shell's `PATH` to send every build through it, or only in one tool's environment: an editor's build settings, a fastlane lane's `ENV`, a CI step.
+- `--dir <dir>` writes it somewhere else. Running install again changes nothing and answers `present`.
+- `pfxrun shim remove` deletes the script only when the file is exactly the one pfxrun writes. Another `xcodebuild` in that folder is never deleted (`target_not_found`), and install never overwrites one (`target_exists`). A missing script is not an error.
+- `--json` prints `{"dir", "path", "outcome"}`, with `outcome` one of `installed`, `present`, `removed` or `absent`.
+- The real xcodebuild is always `/usr/bin/xcodebuild`, never looked up on `PATH`, where the shim would find itself. A tool that runs `xcrun xcodebuild` or the full path skips the shim.
+
+**Where the products go.** A tool looks for what it built where xcodebuild would have put it. So once a build in the slot exits 0, pfxrun clones the slot's `Build/Products` there, with the same APFS clone as `--products`:
+
+- With the caller's own `-derivedDataPath <dir>`, relative to the folder the call runs in, the products go into `<dir>/Build/Products`. pfxrun takes the flag off the call, because the slot keeps its own build data, instead of refusing it as `pfxrun build` does.
+- Without it, they go into the folder Xcode itself keeps for the project: `~/Library/Developer/Xcode/DerivedData/Acme-<hash>/Build/Products`, or the folder a workspace-relative DerivedData setting names, such as `DerivedData/Acme` beside the project. A later `xcodebuild -showBuildSettings` then sends a tool to a `BUILT_PRODUCTS_DIR` that holds the app. The project is the one `-workspace` or `-project` names, or else the one `.xcodeproj` in the folder. `PFXRUN_DERIVED_DATA` overrides Xcode's root here as it does for `prepare` and `forget`.
+- Only `Build/Products` comes back. Logs, default result bundles, the index and intermediates stay in the slot, so a tool that reads the build log from DerivedData finds nothing new there; pass `-resultBundlePath` to keep a test's results where you want them.
+- A failed build clones nothing. An `archive`, `analyze` or `test-without-building` runs in the slot and brings nothing back; the archive lands at `-archivePath` as usual.
+- A products folder inside the worktree has to be ignored by git, as with `--products`. When it is not, the build runs directly.
+
+**What runs directly.** Wherever a slot cannot do what xcodebuild would, pfxrun runs `/usr/bin/xcodebuild` with the original arguments, in the caller's folder and environment:
+
+- calls that only ask, or need no project: `-showBuildSettings`, `-showBuildSettingsForIndex`, `-list`, `-showdestinations`, `-showTestPlans`, `-resolvePackageDependencies`, `-version`, `-showsdks` and the like. They answer about the worktree's own folders, which are the ones the products were cloned into;
+- `clean`, which in a slot would throw away the warm build every worktree shares;
+- a folder outside any git repository;
+- a build without `-scheme` (with `-target`, or with nothing): xcodebuild builds it into the project's own `build` folder and refuses a `-derivedDataPath` for it;
+- a call whose project pfxrun cannot tell: no `-project` or `-workspace`, and not exactly one `.xcodeproj` in the folder (a Swift package, say);
+- anything `pfxrun build` would refuse before the command starts, the cases where it exits 101, 102, 103, 110 or 114: every slot still busy after `slotWait`, a mirror that failed, a products folder git does not ignore.
+
+The last three say why, on one `pfxrun:` line on stderr:
+
+```
+pfxrun: running xcodebuild directly, without a slot: git does not ignore /Users/me/src/app.worktrees/fix-login/DerivedData/Acme: the products would be mirrored into the slot on every build. Add it to .gitignore.
+```
+
+**Exit codes and output.** As with `pfxrun build`, stdout is xcodebuild's own, its paths point at the worktree, and pfxrun's lines go to stderr. The exit code is xcodebuild's, whether it ran in a slot or directly. Two of pfxrun's own codes remain: `115` when the build succeeded but its products could not be cloned (a folder on another volume, where APFS cannot clone), and `103` when `/usr/bin/xcodebuild` could not be started at all.
+
+**Inside a slot.** A command already running in a slot (a build script, a test helper) that calls `xcodebuild` reaches the shim too. It sees `PFXRUN_SLOT_DERIVED_DATA` and builds in place, into that slot's build data, as `pfxrun build` does, instead of waiting for a second slot.
+
 ### JSON and refusals
 
 Under `--json` stdout carries only the JSON, and pfxrun's other lines go to stderr. Every key is always present, with `null` for what is absent. A refusal prints `{"error": {"code", "message", "choices"}}` on stdout and exits 1; `choices` is `null` or `{"flag", "options": [{"value", "label"}…]}`, the values a caller can re-run with. Codes: `not_a_repository`, `confirmation_required`, `target_missing`, `slot_not_found`, `target_not_found`, `main_checkout`. `pfxrun sim` prints the same shape but exits with its own codes ([above](#pfxrun-sim)).
@@ -481,8 +626,8 @@ Environment:
 | Variable | Effect |
 |---|---|
 | `PFXRUN_SLOTS` | the slot root, instead of `~/Library/Developer/pfxrun/slots` |
-| `PFXRUN_DERIVED_DATA` | Xcode's DerivedData root for `prepare` and `forget`, instead of Xcode's own setting (`defaults read com.apple.dt.Xcode IDECustomDerivedDataLocation`) or `~/Library/Developer/Xcode/DerivedData` |
-| `PFXRUN_SLOT_DERIVED_DATA` | set by pfxrun for the command it runs in a slot; a `pfxrun build` that sees it runs in place |
+| `PFXRUN_DERIVED_DATA` | Xcode's DerivedData root for `prepare`, `forget` and `pfxrun xcodebuild`, instead of Xcode's own setting (`defaults read com.apple.dt.Xcode IDECustomDerivedDataLocation`) or `~/Library/Developer/Xcode/DerivedData` |
+| `PFXRUN_SLOT_DERIVED_DATA` | set by pfxrun for the command it runs in a slot; a `pfxrun build` or `pfxrun xcodebuild` that sees it runs in place |
 | `NO_COLOR` | no colour in pfxrun's own lines |
 
 ## Layout
@@ -492,7 +637,7 @@ src/
   main.zig          usage text, argument parsing, dispatch
   app.zig           the context every command takes: allocator, io, environment, ui
   commands/         one file per subcommand: build.zig, forget.zig, prepare.zig,
-                    sim.zig, slots.zig
+                    shim.zig, sim.zig, slots.zig, xcodebuild.zig
   slot/             the build slots: acquire, args, env, home, lock, orphans,
                     output, products, state, sync
   sim/              the simulator run: config, defaults, devices, json, names,
