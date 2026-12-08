@@ -52,9 +52,12 @@ const usage =
     \\    --events               print progress as NDJSON events on stderr
     \\  slots                    The repository's build slots: which are busy, who holds
     \\                           them, and what each built last
+    \\    --size                 measure each slot and their shared compilation cache
+    \\                           (takes seconds per slot of a large app)
     \\    --json                 print the slots instead of a table
     \\  slots remove <n>...|--all
-    \\                           Remove build slots; a busy one is left alone
+    \\                           Remove build slots; a busy one is left alone. --all also
+    \\                           removes their shared compilation cache
     \\    --dry-run              say which would go
     \\    -y, --yes              go ahead — without it (or --dry-run) nothing is removed
     \\    --json                 print what was (or would be) removed
@@ -181,6 +184,8 @@ fn slotsOpts(gpa: std.mem.Allocator, args: []const []const u8) !slots_cmd.Opts {
         const arg = args[i];
         if (eq(arg, "--json")) {
             opts.json = true;
+        } else if (!opts.remove and !opts.orphans and eq(arg, "--size")) {
+            opts.size = true;
         } else if (opts.remove and eq(arg, "--all")) {
             opts.all = true;
         } else if (opts.remove and eq(arg, "--orphans")) {

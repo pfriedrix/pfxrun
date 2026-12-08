@@ -2672,7 +2672,7 @@ test "--build builds the checkout's scheme in a build slot for the simulator it 
         try fake.line("git -C {s} rev-parse HEAD", .{root}),
     }, calls[0..9]);
     try std.testing.expect(std.mem.startsWith(u8, calls[9], "xcodebuild -project "));
-    try expectMentions(calls[9], &.{ "-scheme App -configuration Debug -destination platform=iOS Simulator,id=" ++ fx.udid ++ " ACME_BUILD=7 build -derivedDataPath ", try fake.path("slots") });
+    try expectMentions(calls[9], &.{ "-scheme App -configuration Debug -destination platform=iOS Simulator,id=" ++ fx.udid ++ " ACME_BUILD=7 build COMPILATION_CACHE_CAS_PATH=", " -derivedDataPath ", try fake.path("slots") });
     try expectCalls(&.{
         "xcrun simctl bootstatus " ++ fx.udid ++ " -b",
         "xcrun simctl terminate " ++ fx.udid ++ " " ++ fx.bundle,

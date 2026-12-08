@@ -213,8 +213,9 @@ fn inSlot(app: app_mod.App, g: sync.Git, cfg: config.Config, slots_root: []const
         std.fs.path.join(app.gpa, &.{ slot.derived_data, args_mod.projectKey(app.gpa, call.argv, rel, sole_project) catch "root" }) catch return code.tool_missing
     else
         slot.derived_data;
-    const mapped = args_mod.map(app.gpa, call.argv, .{ .worktree = call.top, .src = slot.src, .caller_cwd = call.cwd }, if (xcode) derived_data else null) catch
+    const plain = args_mod.map(app.gpa, call.argv, .{ .worktree = call.top, .src = slot.src, .caller_cwd = call.cwd }, if (xcode) derived_data else null) catch
         return code.tool_missing;
+    const mapped = if (xcode) args_mod.withSharedCache(app.gpa, plain, slot.cache) catch return code.tool_missing else plain;
 
     const permit = acquire.permit(app, slots_root, cfg.slotJobs, call.holder, cfg.slotWait, call.watch) catch null;
     const held = permit orelse
@@ -472,6 +473,39 @@ test "a caller's own -derivedDataPath is refused before any slot is taken" {
     try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
     try std.testing.expectEqual(code.usage, b.run(b.top, &.{ "xcodebuild", "-derivedDataPath", "dd", "build" }));
     try std.testing.expect(contains(b.err.buffered(), "Drop -derivedDataPath"));
+}
+
+test "every slot of a repository compiles into one compilation cache beside the slots, and a command that is not xcodebuild gets none" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Bench = undefined;
+    try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+    const bin = try std.fs.path.join(arena, &.{ b.dir, "bin" });
+    try Io.Dir.cwd().createDirPath(b.io, bin);
+    const log = try std.fs.path.join(arena, &.{ b.dir, "args.log" });
+    const xcodebuild = try std.fs.path.join(arena, &.{ bin, "xcodebuild" });
+    try Io.Dir.cwd().writeFile(b.io, .{ .sub_path = xcodebuild, .data = try std.fmt.allocPrint(arena, "#!/bin/sh\necho \"$@\" >> {s}\n", .{log}) });
+    try Io.Dir.cwd().setFilePermissions(b.io, xcodebuild, .fromMode(0o755), .{});
+    const echo = try std.fs.path.join(arena, &.{ bin, "swift" });
+    try Io.Dir.cwd().writeFile(b.io, .{ .sub_path = echo, .data = try std.fmt.allocPrint(arena, "#!/bin/sh\necho \"swift $@\" >> {s}\n", .{log}) });
+    try Io.Dir.cwd().setFilePermissions(b.io, echo, .fromMode(0o755), .{});
+
+    try std.testing.expectEqual(@as(u8, 0), b.run(b.top, &.{ xcodebuild, "-scheme", "App", "build" }));
+    try std.testing.expectEqual(@as(u8, 0), b.run(b.top, &.{ echo, "build" }));
+    const repo = try home.repo(arena, try home.root(arena, &b.environ), b.top);
+    const logged = try Io.Dir.cwd().readFileAlloc(b.io, log, arena, .limited(1 << 16));
+    const want = try std.fmt.allocPrint(arena, "COMPILATION_CACHE_CAS_PATH={s}/CompilationCache.noindex ", .{repo.dir});
+    if (!contains(logged, want)) {
+        std.debug.print("the slot's xcodebuild compiles into a cache of its own, so a second slot recompiles what the first already cached: {s}\n", .{logged});
+        return error.TestUnexpectedResult;
+    }
+    if (std.mem.count(u8, logged, "COMPILATION_CACHE_CAS_PATH") != 1) {
+        std.debug.print("a command other than xcodebuild was handed an Xcode build setting: {s}\n", .{logged});
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "with --products, a successful xcodebuild leaves its products in the worktree in place of the old ones" {

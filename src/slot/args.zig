@@ -33,6 +33,25 @@ pub fn hasDerivedDataPath(argv: []const []const u8) bool {
     return false;
 }
 
+pub const cache_setting = "COMPILATION_CACHE_CAS_PATH";
+
+pub fn setsBuildSetting(argv: []const []const u8, name: []const u8) bool {
+    for (argv[@min(argv.len, 1)..]) |word| {
+        if (word.len > name.len and std.mem.startsWith(u8, word, name) and word[name.len] == '=') return true;
+    }
+    return false;
+}
+
+pub fn withSharedCache(gpa: std.mem.Allocator, words: []const []const u8, cache: []const u8) ![]const []const u8 {
+    if (setsBuildSetting(words, cache_setting)) return words;
+    const at = if (words.len >= 3 and std.mem.eql(u8, words[words.len - 2], "-derivedDataPath")) words.len - 2 else words.len;
+    const out = try gpa.alloc([]const u8, words.len + 1);
+    @memcpy(out[0..at], words[0..at]);
+    out[at] = try std.fmt.allocPrint(gpa, "{s}={s}", .{ cache_setting, cache });
+    @memcpy(out[at + 1 ..], words[at..]);
+    return out;
+}
+
 pub const Paths = struct {
     worktree: []const u8,
     src: []const u8,
@@ -167,6 +186,28 @@ test "xcodebuild gets the slot's build data last, and its output paths stay wher
     try std.testing.expectEqualStrings("/w/ab-1/App/out.xcresult", out[4]);
     try std.testing.expectEqualStrings("-derivedDataPath", out[out.len - 2]);
     try std.testing.expectEqualStrings("/s/1/DerivedData/App", out[out.len - 1]);
+}
+
+test "an xcodebuild in a slot shares the repository's compilation cache, and a cache path of the caller's own wins" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const shared = try withSharedCache(arena, &.{ "xcodebuild", "-scheme", "App", "build", "-derivedDataPath", "/s/1/DerivedData/App" }, "/s/CompilationCache.noindex");
+    try std.testing.expectEqualStrings("COMPILATION_CACHE_CAS_PATH=/s/CompilationCache.noindex", shared[4]);
+    if (!std.mem.eql(u8, shared[shared.len - 2], "-derivedDataPath")) {
+        std.debug.print("the cache setting pushed -derivedDataPath off the end of the command: {s}\n", .{shared[shared.len - 2]});
+        return error.TestUnexpectedResult;
+    }
+
+    const own: []const []const u8 = &.{ "xcodebuild", "COMPILATION_CACHE_CAS_PATH=/mine", "build", "-derivedDataPath", "/s/1/DerivedData/App" };
+    const kept = try withSharedCache(arena, own, "/s/CompilationCache.noindex");
+    if (kept.len != own.len) {
+        std.debug.print("a caller that names its own cache got a second one, and xcodebuild takes whichever comes last\n", .{});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(!setsBuildSetting(&.{ "xcodebuild", "COMPILATION_CACHE_CAS_PATHX=/x" }, cache_setting));
+    try std.testing.expect(!setsBuildSetting(&.{"COMPILATION_CACHE_CAS_PATH=/x"}, cache_setting));
 }
 
 test "each project in a slot keeps its own build data, named after the project or the folder it builds in" {

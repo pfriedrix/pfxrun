@@ -31,7 +31,12 @@ pub const Repo = struct {
             .derived_data = try std.fs.path.join(gpa, &.{ dir, "DerivedData" }),
             .state = try std.fs.path.join(gpa, &.{ dir, "state.json" }),
             .lock = try std.fs.path.join(gpa, &.{ dir, "lock" }),
+            .cache = try self.cache(gpa),
         };
+    }
+
+    pub fn cache(self: Repo, gpa: std.mem.Allocator) ![]const u8 {
+        return std.fs.path.join(gpa, &.{ self.dir, "CompilationCache.noindex" });
     }
 };
 
@@ -42,6 +47,7 @@ pub const Slot = struct {
     derived_data: []const u8,
     state: []const u8,
     lock: []const u8,
+    cache: []const u8,
 };
 
 pub fn repo(gpa: std.mem.Allocator, slots_root: []const u8, main: []const u8) !Repo {

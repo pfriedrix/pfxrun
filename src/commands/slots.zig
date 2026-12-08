@@ -19,6 +19,7 @@ pub const Opts = struct {
     all: bool = false,
     yes: bool = false,
     dry_run: bool = false,
+    size: bool = false,
     cwd: ?[]const u8 = null,
 };
 
@@ -30,6 +31,7 @@ pub const Row = struct {
     last_worktree: ?[]const u8,
     head: ?[]const u8,
     used_at: ?i64,
+    bytes: ?u64 = null,
 };
 
 pub fn rows(app: app_mod.App, repo: home.Repo) ![]Row {
@@ -75,11 +77,34 @@ pub fn run(base: app_mod.App, opts: Opts) !void {
     if (opts.remove) return remove(app, mode, opts, repo);
 
     const found = try rows(app, repo);
+    const cache_path = try repo.cache(app.gpa);
+    const cache: ?[]const u8 = if (disk.isDirectory(app.io, cache_path)) cache_path else null;
+    var cache_bytes: ?u64 = null;
+    var total_bytes: ?u64 = null;
+    if (opts.size) {
+        var paths: std.ArrayList([]const u8) = .empty;
+        for (found) |row| try paths.append(app.gpa, row.path);
+        if (cache) |c| try paths.append(app.gpa, c);
+        const sizes = try disk.usage(app.gpa, app.io, paths.items);
+        var sum: u64 = 0;
+        for (found, sizes[0..found.len]) |*row, s| {
+            row.bytes = s;
+            sum += s;
+        }
+        if (cache != null) {
+            cache_bytes = sizes[found.len];
+            sum += sizes[found.len];
+        }
+        total_bytes = sum;
+    }
     if (opts.json) {
         const body = try std.json.Stringify.valueAlloc(app.gpa, .{
             .repository = main,
             .root = repo.dir,
             .slots = found,
+            .cache = cache,
+            .cache_bytes = cache_bytes,
+            .total_bytes = total_bytes,
         }, .{ .whitespace = .indent_2 });
         app.ui.payload("{s}\n", .{body});
         app.ui.flush();
@@ -91,16 +116,24 @@ pub fn run(base: app_mod.App, opts: Opts) !void {
     }
     const now = app_mod.nowSeconds(app.io);
     for (found) |row| {
+        const size = if (row.bytes) |b| try std.fmt.allocPrint(app.gpa, "  {f}", .{ui.bytes(b)}) else "";
         if (row.holder) |h| {
-            app.ui.info("slot {d}  {f}  {s}  {s}  {s}", .{ row.n, ui.yellow("busy"), h.label, h.worktree, ago(app.gpa, now - h.since) });
+            app.ui.info("slot {d}{s}  {f}  {s}  {s}  {s}", .{ row.n, size, ui.yellow("busy"), h.label, h.worktree, ago(app.gpa, now - h.since) });
         } else if (row.busy) {
-            app.ui.info("slot {d}  {f}", .{ row.n, ui.yellow("busy") });
+            app.ui.info("slot {d}{s}  {f}", .{ row.n, size, ui.yellow("busy") });
         } else if (row.last_worktree) |w| {
-            app.ui.info("slot {d}  {f}  last built {s} at {s}, {s} ago", .{
-                row.n, ui.green("free"), w, app_mod.shortHead(row.head orelse ""), ago(app.gpa, now - (row.used_at orelse now)),
+            app.ui.info("slot {d}{s}  {f}  last built {s} at {s}, {s} ago", .{
+                row.n, size, ui.green("free"), w, app_mod.shortHead(row.head orelse ""), ago(app.gpa, now - (row.used_at orelse now)),
             });
-        } else app.ui.info("slot {d}  {f}  never built", .{ row.n, ui.green("free") });
+        } else app.ui.info("slot {d}{s}  {f}  never built", .{ row.n, size, ui.green("free") });
     }
+    if (cache_bytes) |b| app.ui.info("shared compilation cache  {f}", .{ui.bytes(b)});
+    if (total_bytes) |b| app.ui.info("{f} in {d} slot{s}{s}.", .{
+        ui.bold(try std.fmt.allocPrint(app.gpa, "{f}", .{ui.bytes(b)})),
+        found.len,
+        plural(found.len, "", "s"),
+        if (cache != null) " and their shared compilation cache" else "",
+    });
 }
 
 fn remove(app: app_mod.App, mode: refusal.Mode, opts: Opts, repo: home.Repo) !void {
@@ -155,12 +188,14 @@ fn remove(app: app_mod.App, mode: refusal.Mode, opts: Opts, repo: home.Repo) !vo
     if (!opts.dry_run and removed.items.len > 0) {
         _ = @import("../exec.zig").succeeds(app.gpa, app.io, &.{ "git", "worktree", "prune" }, repo.main);
     }
+    const cache_removed = opts.all and busy.items.len == 0 and try removeCache(app, repo, opts.dry_run);
 
     if (opts.json) {
         const body = try std.json.Stringify.valueAlloc(app.gpa, .{
             .dry_run = opts.dry_run,
             .removed = removed.items,
             .busy = busy.items,
+            .cache_removed = cache_removed,
         }, .{ .whitespace = .indent_2 });
         app.ui.payload("{s}\n", .{body});
         app.ui.flush();
@@ -168,7 +203,21 @@ fn remove(app: app_mod.App, mode: refusal.Mode, opts: Opts, repo: home.Repo) !vo
     }
     const verb = if (opts.dry_run) "Would remove" else "Removed";
     if (removed.items.len > 0) app.ui.success("{s} slot{s} {any}.", .{ verb, if (removed.items.len == 1) "" else "s", removed.items });
+    if (cache_removed) app.ui.success("{s} their shared compilation cache.", .{verb});
     for (busy.items) |n| app.ui.warn("Slot {d} is building; left alone.", .{n});
+}
+
+fn removeCache(app: app_mod.App, repo: home.Repo, dry_run: bool) !bool {
+    const cache = try repo.cache(app.gpa);
+    if (!disk.isDirectory(app.io, cache)) return false;
+    if (dry_run) return true;
+    const grave = try std.fmt.allocPrint(app.gpa, "{s}/.removed-cache-{d}", .{ repo.dir, app_mod.nowSeconds(app.io) });
+    Io.Dir.renameAbsolute(cache, grave, app.io) catch {
+        app.ui.warn("Could not remove the shared compilation cache.", .{});
+        return false;
+    };
+    Io.Dir.cwd().deleteTree(app.io, grave) catch {};
+    return true;
 }
 
 pub const Orphan = struct {
@@ -443,6 +492,94 @@ const Removed = struct {
 fn exists(io: Io, path: []const u8) bool {
     _ = Io.Dir.cwd().statFile(io, path, .{}) catch return false;
     return true;
+}
+
+fn withCache(b: *Bench) ![]const u8 {
+    try @import("../slot/sync.zig").runGitForTest(b.arena, b.io, b.alive.main, &.{ "init", "-q", "-b", "main" });
+    const cache = try b.alive.cache(b.arena);
+    try Io.Dir.cwd().createDirPath(b.io, cache);
+    try Io.Dir.cwd().writeFile(b.io, .{ .sub_path = try std.fs.path.join(b.arena, &.{ cache, "blob" }), .data = &@as([32 * 1024]u8, @splat('c')) });
+    return cache;
+}
+
+test "with --size, the list carries each slot's size, their shared compilation cache's and the total of both" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Bench = undefined;
+    try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+    const cache = try withCache(&b);
+
+    try b.run(.{ .json = true, .cwd = b.alive.main });
+    const plain = try std.json.parseFromSliceLeaky(struct {
+        slots: []const struct { n: u32, bytes: ?u64 },
+        cache: ?[]const u8,
+        cache_bytes: ?u64,
+        total_bytes: ?u64,
+    }, arena, b.out.buffered(), .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqualStrings(cache, plain.cache.?);
+    if (plain.slots[0].bytes != null or plain.total_bytes != null) {
+        std.debug.print("the list measured the slots without --size, which costs seconds per slot on a real app\n", .{});
+        return error.TestUnexpectedResult;
+    }
+
+    try b.run(.{ .json = true, .size = true, .cwd = b.alive.main });
+    const sized = try std.json.parseFromSliceLeaky(struct {
+        slots: []const struct { n: u32, bytes: ?u64 },
+        cache_bytes: ?u64,
+        total_bytes: ?u64,
+    }, arena, b.out.buffered(), .{ .ignore_unknown_fields = true });
+    const slot = sized.slots[0].bytes.?;
+    const shared = sized.cache_bytes.?;
+    try std.testing.expect(slot >= 64 * 1024);
+    try std.testing.expect(shared >= 32 * 1024);
+    if (sized.total_bytes.? != slot + shared) {
+        std.debug.print("the total ({d}) is not the slots plus their cache ({d} + {d}), so the disk it names is not what removing them gives back\n", .{ sized.total_bytes.?, slot, shared });
+        return error.TestUnexpectedResult;
+    }
+
+    try b.run(.{ .size = true, .cwd = b.alive.main });
+    try std.testing.expect(std.mem.indexOf(u8, b.out.buffered(), "shared compilation cache  ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, b.out.buffered(), "in 1 slot and their shared compilation cache.") != null);
+}
+
+test "removing every slot takes their shared compilation cache with them, unless a build still holds a slot" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Bench = undefined;
+    try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+    const cache = try withCache(&b);
+    const two = try b.alive.slot(arena, 2);
+    try Io.Dir.cwd().createDirPath(b.io, two.dir);
+
+    {
+        const held = (try lock.tryTake(arena, b.io, two.lock, .{ .pid = 7, .worktree = "/w/ab-2", .label = "xcodebuild", .since = 1 })).?;
+        defer held.release(b.io);
+        try b.run(.{ .remove = true, .all = true, .yes = true, .json = true, .cwd = b.alive.main });
+        const kept = try std.json.parseFromSliceLeaky(struct { busy: []const u32, cache_removed: bool }, arena, b.out.buffered(), .{ .ignore_unknown_fields = true });
+        try std.testing.expectEqualSlices(u32, &.{2}, kept.busy);
+        if (kept.cache_removed or !exists(b.io, cache)) {
+            std.debug.print("the cache went while slot 2 was building into it, so that build fails mid-way\n", .{});
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    try b.run(.{ .remove = true, .all = true, .dry_run = true, .json = true, .cwd = b.alive.main });
+    const would = try std.json.parseFromSliceLeaky(struct { cache_removed: bool }, arena, b.out.buffered(), .{ .ignore_unknown_fields = true });
+    try std.testing.expect(would.cache_removed);
+    try std.testing.expect(exists(b.io, cache));
+
+    try b.run(.{ .remove = true, .all = true, .yes = true, .cwd = b.alive.main });
+    if (exists(b.io, cache)) {
+        std.debug.print("every slot is gone but their compilation cache stays behind, and nothing else ever removes it\n", .{});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, b.out.buffered(), "Removed their shared compilation cache.") != null);
 }
 
 test "the orphans are the slots of a repository whose checkout is gone, each with its folder, checkout and size" {
