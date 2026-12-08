@@ -115,6 +115,30 @@ pub fn statusOf(term: std.process.Child.Term) u8 {
     };
 }
 
+pub fn foreground(
+    io: Io,
+    argv: []const []const u8,
+    cwd: ?[]const u8,
+    environ: *const std.process.Environ.Map,
+) Error!u8 {
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .cwd = cwdOption(cwd),
+        .environ_map = environ,
+        .stdin = .inherit,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    }) catch return Error.SpawnFailed;
+    forward_pid = child.id.?;
+    forwarding(true);
+    defer {
+        forwarding(false);
+        forward_pid = 0;
+    }
+    const term = child.wait(io) catch return Error.SpawnFailed;
+    return statusOf(term);
+}
+
 pub fn stream(
     gpa: std.mem.Allocator,
     io: Io,
@@ -165,4 +189,17 @@ pub fn message(out: Output) []const u8 {
     const err = std.mem.trim(u8, out.stderr, " \t\r\n");
     if (err.len > 0) return err;
     return std.mem.trim(u8, out.stdout, " \t\r\n");
+}
+
+test "a command run in the foreground hands back its own exit code, and a signal as 128 plus its number" {
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    try environ.put("PATH", "/usr/bin:/bin");
+    try std.testing.expectEqual(@as(u8, 7), try foreground(std.testing.io, &.{ "/bin/sh", "-c", "exit 7" }, null, &environ));
+    const killed = try foreground(std.testing.io, &.{ "/bin/sh", "-c", "kill -TERM $$" }, null, &environ);
+    if (killed != 128 + 15) {
+        std.debug.print("a command killed by SIGTERM came back as {d}, so a caller reads a stopped build as one that failed on its own\n", .{killed});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectError(Error.SpawnFailed, foreground(std.testing.io, &.{"/nonexistent/xcodebuild"}, null, &environ));
 }
