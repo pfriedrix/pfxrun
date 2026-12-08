@@ -9,7 +9,8 @@ const sim_cmd = @import("commands/sim.zig");
 const slots_cmd = @import("commands/slots.zig");
 const ui = @import("ui.zig");
 
-const version = "0.1.0";
+const build_options = @import("build_options");
+const version = build_options.version;
 
 const usage =
     \\Usage: pfxrun <command> [options]
@@ -155,7 +156,7 @@ fn dispatch(app: app_mod.App, args: []const []const u8) !void {
         return;
     }
     if (eq(first, "-V") or eq(first, "--version")) {
-        app.ui.info("{s}", .{version});
+        if (build_options.commit) |commit| app.ui.info("{s}+{s}", .{ version, commit }) else app.ui.info("{s}", .{version});
         return;
     }
     if (eq(first, "slots")) return slotsCommand(app, args[1..]);
@@ -489,7 +490,7 @@ test "forget takes one worktree, with its branch when it is gone, or --orphans w
     try std.testing.expectError(error.ConflictingForget, forgetOpts(arena, &.{"--yes"}));
 }
 
-test "the version is a plain semantic version" {
+test "the version comes from build.zig.zon as a plain semantic version, which the release tag is named after" {
     var parts = std.mem.splitScalar(u8, version, '.');
     var count: usize = 0;
     while (parts.next()) |part| : (count += 1) _ = try std.fmt.parseInt(u32, part, 10);
