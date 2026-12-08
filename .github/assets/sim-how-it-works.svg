@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 680" width="1280" height="680" role="img" aria-labelledby="title desc">
+  <title id="title">How pfxrun runs the app on a simulator per branch</title>
+  <desc id="desc">On the left, the template: a simulator made once per runtime, booted once with the base of system services off, then shut down. In the middle, simulators cloned from it: Acme live for the released app, Acme live fix-login for that branch with push turned back on, and Acme live onboarding for another task. On the right, the steps of every run: find or clone the simulator, get the app, boot, install, answer privacy prompts and write preferences, launch. At the bottom, a branch's first build run of 50 seconds: clone 3, build 22, boot 2, install 13, preferences 1, and 9 more until the app answered.</desc>
+  <style>
+    .bg { fill: #ffffff }
+    .edge { stroke: #d0d7de }
+    .card { fill: #f6f8fa }
+    .tray { fill: #fff6f0 }
+    .ink { fill: #1f2328 }
+    .muted { fill: #59636e }
+    .faint { stroke: #afb8c1 }
+    .rail { stroke: #d0d7de }
+    .chip { fill: #ffe7d9 }
+    .chip-ink { fill: #bc3a1d }
+    .chip-none { fill: #eaeef2 }
+    .rest { fill: #d0d7de }
+    .sep { stroke: #ffffff }
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace }
+    .cap { font-size: 13px; font-weight: 600; letter-spacing: 1.6px }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #0d1117 }
+      .edge { stroke: #30363d }
+      .card { fill: #161b22 }
+      .tray { fill: #1a1310 }
+      .ink { fill: #e6edf3 }
+      .muted { fill: #9198a1 }
+      .faint { stroke: #484f58 }
+      .rail { stroke: #30363d }
+      .chip { fill: #3d1d12 }
+      .chip-ink { fill: #ffa28b }
+      .chip-none { fill: #21262d }
+      .rest { fill: #3d444d }
+      .sep { stroke: #0d1117 }
+    }
+  </style>
+  <defs>
+    <linearGradient id="heat" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffb347"/>
+      <stop offset="1" stop-color="#f05138"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#f05138"/>
+    </marker>
+    <marker id="arrow-faint" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#8c959f"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="1278" height="678" rx="24" class="bg edge" stroke-width="2"/>
+
+  <text x="60" y="64" class="sans cap muted">MADE ONCE</text>
+  <text x="420" y="64" class="sans cap muted">A SIMULATOR PER BRANCH</text>
+  <text x="880" y="64" class="sans cap muted">EVERY RUN</text>
+
+  <g>
+    <rect x="60" y="150" width="290" height="176" rx="14" class="tray" stroke="#f05138" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="6 5"/>
+    <text x="84" y="188" class="mono ink" font-size="16" font-weight="700">Acme live: template</text>
+    <text x="84" y="218" class="sans muted" font-size="14">booted once with the base of</text>
+    <text x="84" y="240" class="sans muted" font-size="14">system services off, then shut</text>
+    <text x="84" y="262" class="sans muted" font-size="14">down. From then on, only cloned.</text>
+    <rect x="84" y="284" width="196" height="24" rx="12" class="chip-none"/>
+    <text x="182" y="301" class="sans muted" font-size="13" font-weight="600" text-anchor="middle">about 2 min, per runtime</text>
+  </g>
+
+  <g>
+    <rect x="420" y="92" width="380" height="86" rx="12" class="card edge" stroke-width="1.5"/>
+    <text x="444" y="128" class="mono ink" font-size="17" font-weight="700">Acme live</text>
+    <text x="444" y="154" class="sans muted" font-size="14">the released app or --app, shared</text>
+
+    <rect x="420" y="198" width="380" height="86" rx="12" class="card" stroke="#f05138" stroke-width="2"/>
+    <text x="444" y="234" class="mono ink" font-size="17" font-weight="700">Acme live fix-login</text>
+    <rect x="704" y="217" width="76" height="24" rx="12" class="chip"/>
+    <text x="742" y="234" class="sans chip-ink" font-size="13" font-weight="600" text-anchor="middle">+ push</text>
+    <text x="444" y="260" class="sans muted" font-size="14">its own: --build from branch fix-login</text>
+
+    <rect x="420" y="304" width="380" height="86" rx="12" class="card edge" stroke-width="1.5"/>
+    <text x="444" y="340" class="mono ink" font-size="17" font-weight="700">Acme live onboarding</text>
+    <text x="444" y="366" class="sans muted" font-size="14">another task, slim, untouched by fix-login</text>
+  </g>
+
+  <path d="M350 214 C385 214 385 135 412 135" fill="none" class="faint" stroke-width="1.5" stroke-dasharray="4 5" marker-end="url(#arrow-faint)"/>
+  <path d="M350 238 C380 238 380 241 412 241" fill="none" stroke="#f05138" stroke-width="2.5" marker-end="url(#arrow)"/>
+  <path d="M350 262 C385 262 385 347 412 347" fill="none" class="faint" stroke-width="1.5" stroke-dasharray="4 5" marker-end="url(#arrow-faint)"/>
+  <text x="205" y="350" class="sans muted" font-size="13" text-anchor="middle">every new simulator is a clone: 3 s</text>
+
+  <path d="M800 241 C836 241 836 121 872 121" fill="none" stroke="#f05138" stroke-width="2.5" marker-end="url(#arrow)"/>
+
+  <g class="sans">
+    <path d="M902 121 V421" class="rail" stroke-width="2"/>
+
+    <circle cx="902" cy="121" r="14" fill="url(#heat)"/>
+    <text x="902" y="126" font-size="14" font-weight="700" fill="#ffffff" text-anchor="middle">1</text>
+    <text x="930" y="116" class="ink" font-size="16" font-weight="700">Find the simulator</text>
+    <text x="930" y="138" class="muted" font-size="14">by name, or clone the template</text>
+
+    <circle cx="902" cy="181" r="14" fill="url(#heat)"/>
+    <text x="902" y="186" font-size="14" font-weight="700" fill="#ffffff" text-anchor="middle">2</text>
+    <text x="930" y="176" class="ink" font-size="16" font-weight="700">Get the app</text>
+    <text x="930" y="198" class="muted" font-size="14">release · --app · --build in a slot</text>
+
+    <circle cx="902" cy="241" r="14" fill="url(#heat)"/>
+    <text x="902" y="246" font-size="14" font-weight="700" fill="#ffffff" text-anchor="middle">3</text>
+    <text x="930" y="236" class="ink" font-size="16" font-weight="700">Boot</text>
+    <text x="930" y="258" class="muted" font-size="14">services: the base less the needs</text>
+
+    <circle cx="902" cy="301" r="14" fill="url(#heat)"/>
+    <text x="902" y="306" font-size="14" font-weight="700" fill="#ffffff" text-anchor="middle">4</text>
+    <text x="930" y="296" class="ink" font-size="16" font-weight="700">Install</text>
+    <text x="930" y="318" class="muted" font-size="14">--fresh uninstalls it first</text>
+
+    <circle cx="902" cy="361" r="14" fill="url(#heat)"/>
+    <text x="902" y="366" font-size="14" font-weight="700" fill="#ffffff" text-anchor="middle">5</text>
+    <text x="930" y="356" class="ink" font-size="16" font-weight="700">Privacy and preferences</text>
+    <text x="930" y="378" class="muted" font-size="14">--privacy · --defaults</text>
+
+    <circle cx="902" cy="421" r="14" fill="url(#heat)"/>
+    <text x="902" y="426" font-size="14" font-weight="700" fill="#ffffff" text-anchor="middle">6</text>
+    <text x="930" y="416" class="ink" font-size="16" font-weight="700">Launch</text>
+    <text x="930" y="438" class="muted" font-size="14">prints the simulator's UDID</text>
+  </g>
+
+  <path d="M60 480 h1160" class="edge" stroke-width="1.5"/>
+
+  <g class="sans">
+    <text x="60" y="528" class="ink" font-size="17" font-weight="700">A branch's first --build run: 50 s until the app answered</text>
+    <text x="1220" y="528" class="muted" font-size="15" text-anchor="end">before pfxrun: 252 s</text>
+
+    <rect x="60" y="548" width="1160" height="40" rx="8" class="rest"/>
+    <rect x="60" y="548" width="70" height="40" rx="8" fill="#ffb347"/>
+    <rect x="126" y="548" width="8" height="40" fill="#ffb347"/>
+    <rect x="130" y="548" width="510" height="40" fill="#f05138"/>
+    <rect x="640" y="548" width="46" height="40" fill="#ffb347"/>
+    <rect x="686" y="548" width="302" height="40" fill="#f78b4a"/>
+    <rect x="988" y="548" width="23" height="40" fill="#ffb347"/>
+    <path d="M130 548 v40 M640 548 v40 M686 548 v40 M988 548 v40 M1011 548 v40" class="sep" stroke-width="2"/>
+
+    <text x="385" y="574" font-size="15" font-weight="700" fill="#ffffff" text-anchor="middle">build in a warm slot · 22 s</text>
+    <text x="837" y="574" font-size="15" font-weight="700" fill="#ffffff" text-anchor="middle">install · 13 s</text>
+    <text x="1115" y="574" class="ink" font-size="15" font-weight="600" text-anchor="middle">the rest · 9 s</text>
+
+    <path d="M95 592 v14 M663 592 v14 M999 592 v14" class="faint" stroke-width="1.5"/>
+    <text x="95" y="626" class="muted" font-size="14" text-anchor="middle">clone · 3 s</text>
+    <text x="663" y="626" class="muted" font-size="14" text-anchor="middle">boot · 2 s</text>
+    <text x="999" y="626" class="muted" font-size="14" text-anchor="middle">preferences · 1 s</text>
+  </g>
+</svg>

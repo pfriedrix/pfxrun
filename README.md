@@ -115,6 +115,10 @@ git worktree remove ../app.worktrees/fix-login
 
 ## How it works
 
+pfxrun does two jobs: it builds in [slots](#warm-builds-in-slots), and it runs the app on [a simulator per branch](#a-simulator-per-branch).
+
+### Warm builds in slots
+
 <img src=".github/assets/how-it-works.svg" alt="Worktrees on the left, build slots in the middle, results on the right. 1: the worktree is mirrored into a slot, copying only files whose content differs. 2: the slot builds incrementally. 3: output paths point back at the worktree, and the app is cloned back." width="100%">
 
 **Why a new worktree builds cold.** Xcode decides what to rebuild from where a file is and when it last changed. A new worktree changes both: a new path, and `git worktree add` stamps every file with the current time. So its first build compiles everything, however little differs from the worktree next to it. Copying DerivedData over does not help either: the build records name the old path.
@@ -127,6 +131,31 @@ git worktree remove ../app.worktrees/fix-login
 4. **points the output back at you**: a compiler error names the file in your worktree, and the exit code is your command's.
 
 A worked example: worktree `fix-login` has 3 files edited since slot 1's last build. pfxrun copies those 3 into slot 1 (148 ms). Xcode compiles them and what depends on them, and the whole build takes 22 s. The same build straight in the worktree would compile all 3,963 Swift files.
+
+### A simulator per branch
+
+<img src=".github/assets/sim-how-it-works.svg" alt="A template made once, booted once with the base of system services off. Simulators cloned from it: Acme live for the released app, Acme live fix-login with push turned back on, Acme live onboarding for another task. Every run: find or clone the simulator, get the app, boot, install, privacy and preferences, launch. A branch's first build run: clone 3 s, build 22 s, boot 2 s, install 13 s, preferences 1 s, 50 s until the app answered." width="100%">
+
+**Why a new simulator is slow.** A simulator of its own per branch keeps tasks apart: one task's app data, privacy answers and preferences never leak into another's. But a simulator made with `simctl create` starts cold. Its first boot takes about 25 s with every system service running: 220 processes in its first minute, against 86 on a slim one. And the app it gets was built cold in the worktree. Before pfxrun, a branch's first run took 252 s from the command until the app answered.
+
+**What pfxrun does instead.**
+
+1. **Makes a template once.** For each runtime and device type, pfxrun creates one simulator, `Acme live: template`, boots it once to turn off the system services your config leaves out (`simulator.without`), and shuts it down. That takes about 2 minutes, once.
+2. **Clones it per branch.** Every new simulator is a `simctl clone` of the template: about 3 s, and it boots in 2–4 s with those services already off. Its name comes from your config and the branch, `Acme live fix-login`, so the next run on that branch finds the same simulator, with the app and its data still on it.
+3. **Turns back on only what the task needs.** When a worktree [needs](#pfxrun-needs) `push`, pfxrun writes that into its clone before the first boot, so nothing reboots. Every other branch keeps the slim simulator.
+4. **Runs the same steps every time:** gets the app, boots, installs, answers privacy prompts, writes preferences, launches, and prints the simulator's UDID. You say what the app should hold (`--privacy`, `--defaults`), and pfxrun makes it so.
+
+Only `--build` gives a branch its own simulator. Runs of the released app, or of an `.app` you pass, all share one: `Acme live`.
+
+A worked example: an agent starts on branch `fix-login`. It runs `pfxrun needs add push`, then `pfxrun sim --config acme.json --build`.
+
+- **3 s.** There is no `Acme live fix-login` yet, so pfxrun clones the template. The clone starts with the base off, less push.
+- **22 s.** The app builds in a warm slot and lands in the worktree's `DerivedData`.
+- **2 s.** The simulator boots. Its services already match, so nothing reboots.
+- **13 s + 1 s.** The app is installed, and its preferences are written.
+- Then the app launches: **50 s** from the command until it answered its first request.
+
+The next `--build` run on `fix-login` finds that simulator as it was left and takes 32 s. Once the branch is deleted, a later `--build` run removes its simulator when it is shut down, and `pfxrun forget` removes it right away.
 
 ## What it saves
 
@@ -469,7 +498,7 @@ A1B2C3D4-0000-1111-2222-333344445555
 | `--instance B` with `--build` | `Acme live feature-acme-12 B` |
 | the template | `Acme live: template` |
 
-**The template** is a simulator made once per runtime and device type, booted once to turn the whole base of services off, and shut down. Every new simulator is a clone of it, so it boots with those services already off. Making it takes about 2 minutes, once per runtime.
+**The template and the clones**, with a worked example and where the seconds go: [A simulator per branch](#a-simulator-per-branch).
 
 **pfxrun only touches simulators it named.** A `--build` run also deletes the simulators of branches that are gone, but only shut-down ones whose name matches a branch git no longer lists. It never deletes a booted simulator, the app's own, an instance without a branch, or the template; when git lists no branch, it deletes nothing.
 
