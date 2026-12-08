@@ -3,6 +3,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const json = @import("json.zig");
+const capabilities = @import("capabilities.zig");
 
 pub const Release = struct {
     repository: []const u8,
@@ -27,8 +28,17 @@ pub const Simulator = struct {
     name: []const u8,
     min_ios: u32,
     disabled_services: ?[]const []const u8 = null,
+    without: ?[]const []const u8 = null,
     device: ?[]const u8 = null,
     runtime: ?[]const u8 = null,
+
+    pub fn services(self: Simulator, arena: Allocator) Allocator.Error!?[]const []const u8 {
+        if (self.without == null and self.disabled_services == null) return null;
+        var words: std.ArrayList([]const u8) = .empty;
+        if (self.without) |names| try words.appendSlice(arena, names);
+        if (self.disabled_services) |raw| try words.appendSlice(arena, raw);
+        return try capabilities.expand(arena, words.items);
+    }
 };
 
 pub const Config = struct {
@@ -77,6 +87,7 @@ pub fn parse(arena: Allocator, file: []const u8, text: []const u8, need: Need) A
             .name = try check.string(simulator, "simulator.", "name"),
             .min_ios = try check.version(simulator, "simulator.", "min_ios"),
             .disabled_services = try check.optionalStrings(simulator, "simulator.", "disabled_services"),
+            .without = try check.capabilityList(simulator, "simulator.", "without"),
             .device = if (simulator) |s| try check.optionalString(s, "simulator.", "device") else null,
             .runtime = if (simulator) |s| try check.optionalString(s, "simulator.", "runtime") else null,
         },
@@ -192,6 +203,30 @@ const Check = struct {
             return null;
         }
         return value.string;
+    }
+
+    fn capabilityList(self: *Check, parent: ?std.json.ObjectMap, prefix: []const u8, key: []const u8) Allocator.Error!?[]const []const u8 {
+        const map = parent orelse return null;
+        const value = map.get(key) orelse return null;
+        if (value == .string and std.mem.eql(u8, value.string, capabilities.everything)) return try capabilities.names(self.arena);
+        if (value != .array) {
+            try self.wrong(prefix, key, "\"all\" or an array of capability names", value);
+            return null;
+        }
+        const list = try self.arena.alloc([]const u8, value.array.items.len);
+        for (value.array.items, list) |item, *slot| {
+            if (item != .string) {
+                try self.wrong(prefix, key, "\"all\" or an array of capability names", value);
+                return null;
+            }
+            if (capabilities.lookup(item.string) == null) {
+                const known = try std.mem.join(self.arena, ", ", try capabilities.names(self.arena));
+                try self.problem("{s}{s} names {s}, which is not a capability; the capabilities are {s}, and a service by its own name goes in {s}disabled_services", .{ prefix, key, try json.compact(self.arena, item), known, prefix });
+                return null;
+            }
+            slot.* = item.string;
+        }
+        return list;
     }
 
     fn optionalStrings(self: *Check, parent: ?std.json.ObjectMap, prefix: []const u8, key: []const u8) Allocator.Error!?[]const []const u8 {
@@ -332,6 +367,40 @@ test "a config names the build's destination, the services to keep disabled and 
     try std.testing.expectEqualStrings("Products.storekit", config.storekit.?);
     try std.testing.expectEqual(@as(usize, 2), config.simulator.disabled_services.?.len);
     try std.testing.expectEqualStrings("com.example.tips", config.simulator.disabled_services.?[1]);
+}
+
+test "simulator.without names capabilities or all, adds their services ahead of disabled_services, and refuses a word that is not a capability" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const named = (try parse(arena, "acme.json",
+        \\{"bundle_id": "com.example.acme", "simulator": {"name": "Acme live", "min_ios": 17, "without": ["push", "weather"], "disabled_services": ["com.example.indexer", "com.apple.apsd"]}}
+    , .local)).config;
+    const base = (try named.simulator.services(arena)).?;
+    try std.testing.expectEqual(@as(usize, 3), base.len);
+    try std.testing.expectEqualStrings("com.apple.apsd", base[0]);
+    try std.testing.expectEqualStrings("com.apple.weatherd", base[1]);
+    try std.testing.expectEqualStrings("com.example.indexer", base[2]);
+
+    const all = (try parse(arena, "acme.json",
+        \\{"bundle_id": "com.example.acme", "simulator": {"name": "Acme live", "min_ios": 17, "without": "all"}}
+    , .local)).config;
+    try std.testing.expectEqual(capabilities.table.len, all.simulator.without.?.len);
+
+    const none = (try parse(arena, "acme.json",
+        \\{"bundle_id": "com.example.acme", "simulator": {"name": "Acme live", "min_ios": 17}}
+    , .local)).config;
+    if (try none.simulator.services(arena) != null) {
+        std.debug.print("a config that names no services would have every simulator's services rewritten\n", .{});
+        return error.TestUnexpectedResult;
+    }
+
+    const wrong = try parse(arena, "acme.json",
+        \\{"bundle_id": "com.example.acme", "simulator": {"name": "Acme live", "min_ios": 17, "without": ["pushes"]}}
+    , .local);
+    try std.testing.expect(std.mem.indexOf(u8, wrong.invalid, "simulator.without names \"pushes\", which is not a capability") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wrong.invalid, "push, location") != null);
 }
 
 test "a config without the build is refused for --build but not for the release, and every missing key and key of the wrong type is named by its path in one message that names the file" {

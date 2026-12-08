@@ -59,8 +59,8 @@ scratch folder.
 `src/` holds the units — one concern per file (`git.zig`, `disk.zig`, `exec.zig`,
 `refusal.zig`, `ui.zig`, `config.zig`), and `src/slot/` the units of the build slots
 (`acquire`, `args`, `env`, `home`, `lock`, `orphans`, `output`, `products`, `state`,
-`sync`), `src/sim/` the units of the simulator run (`config`, `defaults`, `devices`, `json`,
-`names`, `plist`, `record`, `report`, `services`), and `src/xcode/` those of a worktree's Xcode
+`sync`), `src/sim/` the units of the simulator run (`capabilities`, `config`, `defaults`, `devices`,
+`json`, `names`, `needs`, `plist`, `record`, `report`, `services`), and `src/xcode/` those of a worktree's Xcode
 state (`derived`, `packages`, `plist`, `settings`, `workspace`). `src/commands/` holds one file
 per subcommand, composing those units.
 Shared behavior belongs in a `src/` module with its own tests, not inside a command file.
@@ -195,6 +195,18 @@ Do not "simplify" `build.zig`'s separate `test_mod`: reusing the executable's mo
   that neither the seed nor `forget` ever finds. The settings file is found through `USER` from
   `app.environ`; a test that leaves `USER` unset reads none, which keeps the person's own Xcode
   settings out of every other test.
+- **The capability vocabulary is checked against a runtime, not derived from one.** Every service
+  in `sim/capabilities.zig` was matched against the launchd `Label`s of the iOS 27.2 runtime; a name
+  that is not there disables nothing and nothing says so, so a new name is checked the same way.
+  Changing a group changes the base of every config whose `simulator.without` names it, so each of
+  those templates is made again (about 2 minutes) on its next run. `capabilities.essential` is what
+  no group may hold, and a test enforces it: `nanoregistryd` off hangs the boot and `sleepd` off
+  makes SpringBoard spin, both measured, though neither name looks essential.
+- **The template holds the whole base; a branch clone holds the base less the worktree's needs.**
+  `sim` seeds a fresh clone's `disabled.plist` from the list it wants (`services.document`), not
+  from the template's file, so the clone's first boot already matches and is not rebooted. Only a
+  `--build` run reads `.pfxrun/needs`: the app's own simulator is shared by every other run, and
+  needs there would reboot it from task to task.
 - **DerivedData orphans need a definitely gone workspace.** `disk.gone` is true only for
   `FileNotFound`/`NotDir`; a permission error or an unmounted volume keeps the folder.
 - **`sim` runs `build` in-process.** It passes `build.Opts.log` (the command's output goes to
