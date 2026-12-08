@@ -51,6 +51,7 @@ pub const Timing = struct {
 pub const Opts = struct {
     config: ?[]const u8 = null,
     build: bool = false,
+    app: ?[]const u8 = null,
     fresh: bool = false,
     instance: ?[]const u8 = null,
     udid: ?[]const u8 = null,
@@ -100,6 +101,7 @@ const kinds = struct {
     const products_failed: Kind = .{ .status = code.products_failed, .name = "products_failed" };
     const config_invalid: Kind = .{ .status = code.input_invalid, .name = "config_invalid" };
     const defaults_invalid: Kind = .{ .status = code.input_invalid, .name = "defaults_invalid" };
+    const app_invalid: Kind = .{ .status = code.input_invalid, .name = "app_invalid" };
     const no_simulator: Kind = .{ .status = code.no_simulator, .name = "no_simulator" };
     const simulator_failed: Kind = .{ .status = code.simulator_failed, .name = "simulator_failed" };
     const release_failed: Kind = .{ .status = code.release_failed, .name = "release_failed" };
@@ -159,6 +161,13 @@ pub fn productsLock(arena: Allocator, cache: []const u8, folder: []const u8) All
     return std.fmt.allocPrint(arena, "{s}/products-{s}.lock", .{ cache, &hex });
 }
 
+pub fn unpackedFolder(arena: Allocator, cache: []const u8, archive: []const u8) Allocator.Error![]const u8 {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(archive, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest[0..4], .lower);
+    return std.fs.path.join(arena, &.{ cache, "local", &hex });
+}
+
 pub fn cacheDir(arena: Allocator, home: []const u8) Allocator.Error![]const u8 {
     return std.fs.path.join(arena, &.{ home, "Library", "Caches", "pfxrun" });
 }
@@ -194,6 +203,7 @@ const Source = struct {
     release: ?[]const u8 = null,
     asset: ?[]const u8 = null,
     version: ?[]const u8 = null,
+    path: ?[]const u8 = null,
 };
 
 const Got = struct {
@@ -312,7 +322,8 @@ const Session = struct {
         self.home = self.app.environ.get("HOME") orelse return self.fail(kinds.usage, "HOME is not set, so neither the simulators' data nor pfxrun's cache can be found.", .{});
         self.cache = try cacheDir(self.arena, self.home);
         try self.checkOptions();
-        self.config = switch (try config_mod.load(self.arena, self.io, self.config_path, if (opts.build) .build else .release)) {
+        const need: config_mod.Need = if (opts.build) .build else if (opts.app != null) .local else .release;
+        self.config = switch (try config_mod.load(self.arena, self.io, self.config_path, need)) {
             .config => |found| found,
             .invalid => |message| return self.fail(kinds.config_invalid, "{s}", .{message}),
         };
@@ -320,6 +331,7 @@ const Session = struct {
             .wanted => |found| found,
             .invalid => |message| return self.fail(kinds.defaults_invalid, "{s}", .{message}),
         } else null;
+        const local = if (opts.app) |given| try self.localApp(given) else null;
         const checkout = if (opts.build) try self.located() else null;
 
         const base = self.config.simulator.name;
@@ -330,7 +342,7 @@ const Session = struct {
         const udid = picked.udid;
         const bundle = self.config.bundle_id;
         defer self.releaseProducts();
-        const got = if (checkout) |c| try self.builtApp(c, udid) else try self.downloadedApp();
+        const got = if (local) |found| found else if (checkout) |c| try self.builtApp(c, udid) else try self.downloadedApp();
 
         {
             self.begin(.boot, "waiting for the simulator to boot", .{}, .{ .udid = udid });
@@ -390,6 +402,7 @@ const Session = struct {
             if (!names.validLabel(label)) return self.fail(kinds.usage, "--instance {s}: a label is 1 to {d} ASCII letters and digits, and not \"{s}\".", .{ label, names.max_label, names.template_label });
             if (opts.udid != null) return self.fail(kinds.usage, "--instance and --udid both say which simulator to run on: pass one of them.", .{});
         }
+        if (opts.build and opts.app != null) return self.fail(kinds.usage, "--app and --build both say where the app comes from: pass one of them.", .{});
         if (!opts.build) {
             if (opts.checkout != null) return self.fail(kinds.usage, "--checkout names the checkout --build builds; add --build or drop --checkout.", .{});
             if (opts.build_settings.len > 0) return self.fail(kinds.usage, "--build-setting goes to the build --build runs; add --build or drop --build-setting.", .{});
@@ -401,10 +414,10 @@ const Session = struct {
         const top = try self.run(.git, &.{ "-C", from, "rev-parse", "--show-toplevel" });
         if (!top.ok) return self.fail(kinds.not_a_repository, "--build builds a git checkout, and {s} is not inside one: run it in the app's checkout or name one with --checkout.", .{from});
         const root = top.text();
-        const build = self.config.build.?;
-        const project = if (std.fs.path.isAbsolute(build.project)) build.project else try std.fs.path.join(self.arena, &.{ root, build.project });
+        const target = self.config.build.?.target();
+        const project = if (std.fs.path.isAbsolute(target)) target else try std.fs.path.join(self.arena, &.{ root, target });
         if (!self.exists(project)) {
-            return self.fail(kinds.config_invalid, "--build builds {s}, which has no {s} that {s} names.", .{ root, build.project, self.config_path });
+            return self.fail(kinds.config_invalid, "--build builds {s}, which has no {s} that {s} names.", .{ root, target, self.config_path });
         }
         const branch = (try self.checked(kinds.not_a_repository, .git, &.{ "-C", root, "rev-parse", "--abbrev-ref", "HEAD" })).text();
         const common = try self.run(.git, &.{ "-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir" });
@@ -426,14 +439,21 @@ const Session = struct {
                 return self.fail(kinds.no_simulator, "There is no simulator with udid {s} (xcrun simctl list devices).", .{udid});
             }
             const runtimes = try self.checked(kinds.simulator_failed, .xcrun, &.{ "simctl", "list", "runtimes", "-j" });
-            const min_ios = self.config.simulator.min_ios;
-            const choice = devices.newest(self.arena, runtimes.out, min_ios) catch |err| switch (err) {
+            const simulator = self.config.simulator;
+            const choice = devices.newest(self.arena, runtimes.out, .{ .min_ios = simulator.min_ios, .device = simulator.device, .runtime = simulator.runtime }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Unreadable => return self.fail(kinds.simulator_failed, "xcrun simctl list runtimes -j printed something other than its JSON.", .{}),
-                error.NoSuitableRuntime => return self.fail(kinds.no_simulator, "There is no available iOS {d} or later runtime with an iPhone <N> Pro: install one in Xcode, Settings, Components.", .{min_ios}),
+                error.NoSuitableRuntime => {
+                    const runtime = if (simulator.runtime) |version| try std.fmt.allocPrint(self.arena, "iOS {s} runtime", .{version}) else try std.fmt.allocPrint(self.arena, "iOS {d} or later runtime", .{simulator.min_ios});
+                    const device = if (simulator.device) |type_name| try std.fmt.allocPrint(self.arena, "that supports device type \"{s}\"", .{type_name}) else "with an iPhone <N> Pro";
+                    return self.fail(kinds.no_simulator, "There is no available {s} {s}: install one in Xcode, Settings, Components.", .{ runtime, device });
+                },
             };
             for (listed) |device| {
-                if (device.available and eql(device.name, name) and eql(device.runtime, choice.runtime)) return .{ .udid = device.udid, .name = name, .made = false };
+                if (sameSimulator(device, name, choice) and (device.device_type.len == 0 or eql(device.device_type, choice.device_type))) return .{ .udid = device.udid, .name = name, .made = false };
+            }
+            for (listed) |device| {
+                if (sameSimulator(device, name, choice)) try self.replaceSimulator(device, choice);
             }
             break :choice choice;
         };
@@ -448,6 +468,12 @@ const Session = struct {
             },
         };
         return .{ .udid = udid, .name = name, .made = true };
+    }
+
+    fn replaceSimulator(self: *Session, device: devices.Device, choice: devices.Choice) Error!void {
+        if (!device.shut_down) _ = try self.run(.xcrun, &.{ "simctl", "shutdown", device.udid });
+        try self.simctl(kinds.simulator_failed, &.{ "delete", device.udid });
+        self.report.note(.device_changed, "deleted simulator {s}: its device type is {s}, and this run picks {s}; making it again", .{ device.name, deviceTypeName(device.device_type), choice.device_type_name }, .{ .simulator = device.name, .udid = device.udid, .from = device.device_type, .to = choice.device_type });
     }
 
     fn listedDevices(self: *Session) Error![]const devices.Device {
@@ -642,6 +668,44 @@ const Session = struct {
         return .{ .path = app, .source = source };
     }
 
+    fn localApp(self: *Session, given: []const u8) Error!Got {
+        const named = if (std.fs.path.isAbsolute(given)) given else try std.fs.path.join(self.arena, &.{ self.opts.cwd orelse ".", given });
+        const path = Io.Dir.cwd().realPathFileAlloc(self.io, named, self.arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.FileNotFound, error.NotDir => return self.fail(kinds.app_invalid, "--app {s}: there is no such file or folder.", .{given}),
+            else => return self.fail(kinds.app_invalid, "--app {s} cannot be read: {s}.", .{ given, @errorName(err) }),
+        };
+        const source: Source = .{ .kind = "local", .path = path };
+        const stat = Io.Dir.cwd().statFile(self.io, path, .{}) catch |err| return self.fail(kinds.app_invalid, "--app {s} cannot be read: {s}.", .{ path, @errorName(err) });
+        if (stat.kind == .directory and std.mem.endsWith(u8, path, ".app")) {
+            if (!try self.identified(path)) return self.fail(kinds.app_invalid, "--app {s} is not the app with bundle id {s}.", .{ path, self.config.bundle_id });
+            return .{ .path = path, .source = source };
+        }
+        if (stat.kind != .file or !archived(path)) {
+            return self.fail(kinds.app_invalid, "--app {s}: name a .app folder, or a .zip, .tar.gz or .tgz that holds the .app at its top level.", .{path});
+        }
+
+        const unpacked = try unpackedFolder(self.arena, self.cache, path);
+        const folder = std.fs.path.dirname(unpacked).?;
+        const stamp = try std.fmt.allocPrint(self.arena, "{s}.stamp", .{unpacked});
+        const unchanged = try std.fmt.allocPrint(self.arena, "{d}:{d}", .{ stat.size, stat.mtime.nanoseconds });
+        const cached = Io.Dir.cwd().readFileAlloc(self.io, stamp, self.arena, .limited(4096)) catch null;
+        if (cached != null and eql(cached.?, unchanged)) {
+            if (try self.bundledApp(unpacked)) |app| return .{ .path = app, .source = source };
+        }
+
+        self.begin(.unpack, "unpacking {s}", .{std.fs.path.basename(path)}, .{ .path = path, .folder = unpacked });
+        defer self.end();
+        try self.makeDirectory(folder);
+        Io.Dir.cwd().deleteFile(self.io, stamp) catch {};
+        Io.Dir.cwd().deleteTree(self.io, unpacked) catch {};
+        try self.makeDirectory(unpacked);
+        _ = try self.checked(kinds.app_invalid, .tar, &.{ "-xzf", path, "-C", unpacked });
+        const app = (try self.bundledApp(unpacked)) orelse return self.fail(kinds.app_invalid, "--app {s} holds no app with bundle id {s} at its top level.", .{ path, self.config.bundle_id });
+        Io.Dir.cwd().writeFile(self.io, .{ .sub_path = stamp, .data = unchanged }) catch {};
+        return .{ .path = app, .source = source };
+    }
+
     const Asset = struct {
         version: []const u8,
         size: u64,
@@ -690,12 +754,12 @@ const Session = struct {
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(self.arena, &.{
             self.opts.tools.xcodebuild,
-            "-project",
-            build.project,
+            if (build.workspace != null) "-workspace" else "-project",
+            build.target(),
             "-scheme",
             build.scheme,
             "-configuration",
-            "Debug",
+            build.configuration,
             "-destination",
             build.destination orelse try std.fmt.allocPrint(self.arena, "platform=iOS Simulator,id={s}", .{udid}),
         });
@@ -727,7 +791,7 @@ const Session = struct {
             if (status == code.products_failed) return self.fail(kinds.products_failed, "{s}", .{lastLine(lines)});
             return self.fail(kinds.build_failed, "The build of {s} failed (log: {s}){s}", .{ build.scheme, log_path, try self.errorLines(log_path) });
         }
-        const products = try std.fs.path.join(self.arena, &.{ derived, "Build", "Products", "Debug-iphonesimulator" });
+        const products = try std.fs.path.join(self.arena, &.{ derived, "Build", "Products", try std.fmt.allocPrint(self.arena, "{s}-iphonesimulator", .{build.configuration}) });
         const app = (try self.bundledApp(products)) orelse return self.fail(kinds.build_failed, "The build left no app with bundle id {s} in {s}.", .{ self.config.bundle_id, products });
         return .{ .path = app, .source = .{ .kind = "build", .commit = commit } };
     }
@@ -772,11 +836,15 @@ const Session = struct {
         std.mem.sort([]const u8, found.items, {}, lessThan);
         for (found.items) |entry| {
             const app = try std.fs.path.join(self.arena, &.{ directory, entry });
-            const info = try std.fs.path.join(self.arena, &.{ app, "Info.plist" });
-            const identifier = try self.run(.plutil, &.{ "-extract", "CFBundleIdentifier", "raw", "-o", "-", info });
-            if (identifier.ok and eql(identifier.text(), self.config.bundle_id)) return app;
+            if (try self.identified(app)) return app;
         }
         return null;
+    }
+
+    fn identified(self: *Session, app: []const u8) Error!bool {
+        const info = try std.fs.path.join(self.arena, &.{ app, "Info.plist" });
+        const identifier = try self.run(.plutil, &.{ "-extract", "CFBundleIdentifier", "raw", "-o", "-", info });
+        return identifier.ok and eql(identifier.text(), self.config.bundle_id);
     }
 
     const Retry = enum { only_missing, always };
@@ -1179,6 +1247,22 @@ fn lastLine(text: []const u8) []const u8 {
     return if (std.mem.startsWith(u8, line, "pfxrun: ")) line["pfxrun: ".len..] else line;
 }
 
+fn sameSimulator(device: devices.Device, name: []const u8, choice: devices.Choice) bool {
+    return device.available and eql(device.name, name) and eql(device.runtime, choice.runtime);
+}
+
+fn deviceTypeName(identifier: []const u8) []const u8 {
+    const prefix = "com.apple.CoreSimulator.SimDeviceType.";
+    return if (std.mem.startsWith(u8, identifier, prefix)) identifier[prefix.len..] else identifier;
+}
+
+fn archived(path: []const u8) bool {
+    inline for (.{ ".zip", ".tar.gz", ".tgz" }) |suffix| {
+        if (std.ascii.endsWithIgnoreCase(path, suffix)) return true;
+    }
+    return false;
+}
+
 fn assetStem(asset: []const u8) []const u8 {
     var stem = asset;
     inline for (.{ ".tar.gz", ".tgz", ".zip" }) |suffix| {
@@ -1279,6 +1363,10 @@ const Knobs = struct {
     build_fails: bool = false,
     branches: []const u8 = ":",
     destination: ?[]const u8 = null,
+    workspace: ?[]const u8 = null,
+    configuration: ?[]const u8 = null,
+    device: ?[]const u8 = null,
+    runtime: ?[]const u8 = null,
 };
 
 const xcrun_script =
@@ -1435,16 +1523,16 @@ const git_script =
 const xcodebuild_script =
     \\#!/bin/sh
     \\printf 'xcodebuild %s\n' "$*" >> '{[dir]s}/calls.log'
-    \\dd=''
-    \\while [ $# -gt 0 ]; do if [ "$1" = -derivedDataPath ]; then dd="$2"; fi; shift; done
+    \\dd=''; cfg=''
+    \\while [ $# -gt 0 ]; do if [ "$1" = -derivedDataPath ]; then dd="$2"; fi; if [ "$1" = -configuration ]; then cfg="$2"; fi; shift; done
     \\{[result]s}
     \\
 ;
 
 const xcodebuild_succeeds =
-    \\mkdir -p "$dd/Build/Products/Debug-iphonesimulator/Acme.app"
-    \\printf 'com.example.acme' > "$dd/Build/Products/Debug-iphonesimulator/Acme.app/Info.plist"
-    \\printf 'products from the app' > "$dd/Build/Products/Debug-iphonesimulator/Acme.app/Products.storekit"
+    \\mkdir -p "$dd/Build/Products/$cfg-iphonesimulator/Acme.app"
+    \\printf 'com.example.acme' > "$dd/Build/Products/$cfg-iphonesimulator/Acme.app/Info.plist"
+    \\printf 'products from the app' > "$dd/Build/Products/$cfg-iphonesimulator/Acme.app/Products.storekit"
     \\echo '** BUILD SUCCEEDED **'
 ;
 
@@ -1561,9 +1649,17 @@ const Fake = struct {
         const a = self.arena;
         var text: std.ArrayList(u8) = .empty;
         try text.appendSlice(a, "{\"bundle_id\":\"com.example.acme\",\"app\":{\"repository\":\"example/acme\",\"release\":\"latest\",\"asset\":\"Acme.app.tar.gz\"},");
-        try text.appendSlice(a, "\"build\":{\"project\":\"Acme.xcodeproj\",\"scheme\":\"App\",\"derived_data\":\"DerivedData\",\"wrapper\":\"acme-wrap\"");
+        if (self.knobs.workspace) |workspace| {
+            try text.print(a, "\"build\":{{\"workspace\":\"{s}\"", .{workspace});
+        } else {
+            try text.appendSlice(a, "\"build\":{\"project\":\"Acme.xcodeproj\"");
+        }
+        try text.appendSlice(a, ",\"scheme\":\"App\",\"derived_data\":\"DerivedData\",\"wrapper\":\"acme-wrap\"");
         if (self.knobs.destination) |destination| try text.print(a, ",\"destination\":\"{s}\"", .{destination});
+        if (self.knobs.configuration) |configuration| try text.print(a, ",\"configuration\":\"{s}\"", .{configuration});
         try text.appendSlice(a, "},\"simulator\":{\"name\":\"Acme live\",\"min_ios\":17");
+        if (self.knobs.device) |device| try text.print(a, ",\"device\":\"{s}\"", .{device});
+        if (self.knobs.runtime) |runtime| try text.print(a, ",\"runtime\":\"{s}\"", .{runtime});
         if (self.knobs.services) try text.appendSlice(a, ",\"disabled_services\":[\"com.example.indexer\",\"com.example.tips\",\"com.example.weather\"]");
         try text.appendSlice(a, "}");
         if (self.knobs.storekit) try text.appendSlice(a, ",\"storekit\":\"Products.storekit\"");
@@ -1616,6 +1712,37 @@ const Fake = struct {
         try sync.runGitForTest(self.arena, fx.io, self.checkout, &.{ "commit", "-q", "-m", "first" });
         try sync.runGitForTest(self.arena, fx.io, self.checkout, &.{ "checkout", "-q", "-b", "feature/acme-12-x" });
         if (head == .detached) try sync.runGitForTest(self.arena, fx.io, self.checkout, &.{ "checkout", "-q", "--detach" });
+    }
+
+    fn shell(self: *Fake, command: []const u8) !void {
+        const result = try std.process.run(self.arena, fx.io, .{ .argv = &.{ "/bin/sh", "-c", command } });
+        if (!result.term.success()) {
+            std.debug.print("the test could not set itself up with `{s}`:\n{s}\n", .{ command, result.stderr });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    fn realTar(self: *Fake) !void {
+        self.tools.tar = try self.script("tar", try self.line("#!/bin/sh\nprintf 'tar %s\\n' \"$*\" >> '{s}/calls.log'\nexec /usr/bin/tar \"$@\"\n", .{self.dir}));
+    }
+
+    fn archive(self: *Fake, name: []const u8, with_acme: bool) ![]const u8 {
+        try self.tmp.dir.deleteTree(fx.io, "bundle");
+        if (with_acme) {
+            try self.write("bundle/Acme.app/Info.plist", fx.bundle);
+            try self.write("bundle/Acme.app/Products.storekit", fx.bundle_products);
+            try self.write("bundle/Acme.app/Frameworks/Kit.framework/Versions/A/Kit", "kit");
+            try self.shell(try self.line("cd '{s}/bundle/Acme.app/Frameworks/Kit.framework' && ln -s A Versions/Current && ln -s Versions/Current/Kit Kit", .{self.dir}));
+        }
+        try self.write("bundle/Aux.app/Info.plist", "com.example.other");
+        const bundle = try self.path("bundle");
+        const out = try self.path(name);
+        if (std.mem.endsWith(u8, name, ".zip")) {
+            try self.shell(try self.line("rm -f '{s}' && ditto -c -k '{s}' '{s}'", .{ out, bundle, out }));
+        } else {
+            try self.shell(try self.line("cd '{s}' && /usr/bin/tar -czf '{s}' *.app", .{ bundle, out }));
+        }
+        return out;
     }
 
     fn opts(self: *Fake) !Opts {
@@ -1916,6 +2043,7 @@ test "with the release app, sim clones its simulator from a new template, instal
     try std.testing.expectEqualStrings("latest", field(source, "release").string);
     try std.testing.expectEqualStrings("Acme.app.tar.gz", field(source, "asset").string);
     try std.testing.expectEqualStrings(fx.digest_a, field(source, "version").string);
+    try std.testing.expect(field(source, "path") == .null);
     try std.testing.expect(field(result, "fresh").bool);
     try std.testing.expectEqual(@as(i64, 4242), field(result, "pid").integer);
     try std.testing.expect(field(result, "seconds") == .float or field(result, "seconds") == .integer);
@@ -2685,6 +2813,7 @@ test "--build builds the checkout's scheme in a build slot for the simulator it 
     try std.testing.expectEqualStrings("build", field(source, "kind").string);
     try std.testing.expectEqual(@as(usize, 40), field(source, "commit").string.len);
     try std.testing.expect(field(source, "release") == .null);
+    try std.testing.expect(field(source, "path") == .null);
     try expectMentions(try fake.read("checkout/DerivedData/xcodebuild.log"), &.{"** BUILD SUCCEEDED **"});
     try expectMentions(fake.err, &.{ try fake.line("pfxrun: building App into {s}…", .{derived}), "pfxrun: slot 1: " });
     try std.testing.expect(!try lockHeld(try productsLock(fake.arena, try fake.path(fx.cache), derived)));
@@ -2830,6 +2959,243 @@ test "--build needs the config's build and not its release, and a run without --
     try fake.write("acme.json", "{\"bundle_id\":\"com.example.acme\",\"app\":{\"repository\":\"example/acme\",\"release\":\"latest\",\"asset\":\"Acme.app.tar.gz\"},\"simulator\":{\"name\":\"Acme live\",\"min_ios\":17}}");
     try expectMentions(try fake.refused(try fake.buildOpts(), code.input_invalid, "config_invalid"), &.{"missing build"});
     _ = try fake.launched(try fake.opts());
+}
+
+const local_config = "{\"bundle_id\":\"com.example.acme\",\"simulator\":{\"name\":\"Acme live\",\"min_ios\":17}}";
+
+fn expectLocal(result: std.json.ObjectMap, path: []const u8) !void {
+    const source = field(result, "source").object;
+    try std.testing.expectEqualStrings("local", field(source, "kind").string);
+    try std.testing.expectEqualStrings(path, field(source, "path").string);
+    for ([_][]const u8{ "commit", "repository", "release", "asset", "version" }) |key| {
+        if (field(source, key) != .null) {
+            std.debug.print("source.{s} of an app given by --app is not null, so a caller reads it as a release or a build\n", .{key});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "--app with a .app folder installs that folder where it is, without a download or an unpack, from a config that names no release or build" {
+    var fake: Fake = undefined;
+    try fake.init(.{ .devices_json = fx.own_simulator });
+    defer fake.deinit();
+    try fake.write("acme.json", local_config);
+    try fake.write("builds/Acme.app/Info.plist", fx.bundle);
+    const app = try fake.path("builds/Acme.app");
+    var o = try fake.opts();
+    o.cwd = fake.dir;
+    o.app = "builds/Acme.app/";
+    const result = try fake.launched(o);
+
+    const calls = try fake.calls();
+    try std.testing.expectEqual(@as(usize, 1), count(calls, try fake.line("xcrun simctl install " ++ fx.udid ++ " {s}", .{app})));
+    try std.testing.expectEqual(@as(usize, 0), count(calls, "gh "));
+    try std.testing.expectEqual(@as(usize, 0), count(calls, "tar "));
+    try std.testing.expect(!fake.exists(fx.cache ++ "/local"));
+    try std.testing.expectEqualStrings(app, field(result, "app").string);
+    try expectLocal(result, app);
+}
+
+test "--app with a .tar.gz or a .zip unpacks it into pfxrun's cache before the simulator is touched, keeps the bundle's symlinks, and installs the app with the config's bundle id" {
+    for ([_][]const u8{ "Acme.tar.gz", "Acme.zip" }) |name| {
+        var fake: Fake = undefined;
+        try fake.init(.{ .devices_json = fx.own_simulator });
+        defer fake.deinit();
+        try fake.write("acme.json", local_config);
+        try fake.realTar();
+        const archive = try fake.archive(name, true);
+        var o = try fake.opts();
+        o.app = archive;
+        const result = try fake.launched(o);
+
+        const unpacked = try unpackedFolder(fake.arena, try fake.path(fx.cache), archive);
+        const app = try fake.line("{s}/Acme.app", .{unpacked});
+        const calls = try fake.calls();
+        try std.testing.expectEqualStrings(try fake.line("tar -xzf {s} -C {s}", .{ archive, unpacked }), calls[0]);
+        try std.testing.expectEqual(@as(usize, 1), count(calls, "tar "));
+        try std.testing.expectEqual(@as(usize, 1), count(calls, try fake.line("xcrun simctl install " ++ fx.udid ++ " {s}", .{app})));
+        try std.testing.expectEqualStrings(app, field(result, "app").string);
+        try expectLocal(result, archive);
+        try std.testing.expectEqualStrings("unpack", field(field(result, "steps").array.items[0].object, "step").string);
+
+        var buffer: [64]u8 = undefined;
+        const link = try Io.Dir.cwd().readLink(fx.io, try fake.line("{s}/Frameworks/Kit.framework/Versions/Current", .{app}), &buffer);
+        try std.testing.expectEqualStrings("A", buffer[0..link]);
+        try std.testing.expectEqualStrings("kit", try Io.Dir.cwd().readFileAlloc(fx.io, try fake.line("{s}/Frameworks/Kit.framework/Kit", .{app}), fake.arena, .limited(64)));
+        try std.testing.expect(fake.exists(name));
+        try std.testing.expect(!fake.exists(fx.cache ++ "/Acme"));
+    }
+}
+
+test "--app with an archive that has not changed since the last run installs what that run unpacked, and an archive with another modification time is unpacked again" {
+    var fake: Fake = undefined;
+    try fake.init(.{ .devices_json = fx.own_simulator });
+    defer fake.deinit();
+    try fake.write("acme.json", local_config);
+    try fake.realTar();
+    const archive = try fake.archive("Acme.zip", true);
+    const app = try fake.line("{s}/Acme.app", .{try unpackedFolder(fake.arena, try fake.path(fx.cache), archive)});
+    var o = try fake.opts();
+    o.app = archive;
+
+    for ([_]?[]const u8{ null, null, "202601020304", null }, [_]usize{ 1, 0, 1, 0 }) |touched, unpacks| {
+        if (touched) |stamp| try fake.shell(try fake.line("touch -t {s} '{s}'", .{ stamp, archive }));
+        try fake.reset();
+        const result = try fake.launched(o);
+        const calls = try fake.calls();
+        if (count(calls, "tar ") != unpacks) {
+            std.debug.print("the archive was unpacked {d} times, not {d}, so a run either installs a stale app or unpacks for nothing:\n", .{ count(calls, "tar "), unpacks });
+            for (calls) |call| std.debug.print("  {s}\n", .{call});
+            return error.TestUnexpectedResult;
+        }
+        try std.testing.expectEqual(@as(usize, 1), count(calls, try fake.line("xcrun simctl install " ++ fx.udid ++ " {s}", .{app})));
+        try std.testing.expectEqualStrings(app, field(result, "app").string);
+    }
+}
+
+test "--app beside --build is refused before any command runs, since both say where the app comes from" {
+    var fake: Fake = undefined;
+    try fake.init(.{});
+    defer fake.deinit();
+    var o = try fake.buildOpts();
+    o.app = "/Users/me/src/app/Acme.app";
+    try expectMentions(try fake.refused(o, code.usage, "usage_error"), &.{ "--app", "--build" });
+    try std.testing.expectEqual(@as(usize, 0), (try fake.calls()).len);
+}
+
+test "--app naming nothing, something that is no app or archive, an app with another bundle id, or an archive without the config's app stops sim as app_invalid before it touches a simulator" {
+    var fake: Fake = undefined;
+    try fake.init(.{ .devices_json = fx.own_simulator });
+    defer fake.deinit();
+    try fake.write("acme.json", local_config);
+    try fake.realTar();
+    try fake.write("notes.txt", "");
+    try fake.write("builds/Other.app/Info.plist", "com.example.other");
+    try fake.write("broken.zip", "not an archive");
+    const aux = try fake.archive("Aux.tar.gz", false);
+    const Case = struct { app: []const u8, says: []const []const u8 };
+    for ([_]Case{
+        .{ .app = try fake.path("gone/Acme.app"), .says = &.{ "gone/Acme.app", "no such file or folder" } },
+        .{ .app = try fake.path("notes.txt"), .says = &.{ "notes.txt", ".app folder", ".zip, .tar.gz or .tgz" } },
+        .{ .app = try fake.path("builds"), .says = &.{".app folder"} },
+        .{ .app = try fake.path("builds/Other.app"), .says = &.{ "Other.app", "bundle id " ++ fx.bundle } },
+        .{ .app = aux, .says = &.{ "Aux.tar.gz", "holds no app with bundle id " ++ fx.bundle } },
+        .{ .app = try fake.path("broken.zip"), .says = &.{ "tar -xzf", "broken.zip" } },
+    }) |case| {
+        var o = try fake.opts();
+        o.app = case.app;
+        try expectMentions(try fake.refused(o, code.input_invalid, "app_invalid"), case.says);
+    }
+    try std.testing.expectEqual(@as(usize, 0), count(try fake.calls(), "xcrun "));
+}
+
+test "simulator.device and simulator.runtime pick the runtime and device type the template and the simulator are made of, an iPad included" {
+    const Case = struct { device: ?[]const u8 = null, runtime: ?[]const u8 = null, made: []const u8 };
+    for ([_]Case{
+        .{ .device = "iPad Air 11-inch (M3)", .made = "com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M3 com.apple.CoreSimulator.SimRuntime.iOS-26-5" },
+        .{ .runtime = "26", .made = "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro com.apple.CoreSimulator.SimRuntime.iOS-26-5" },
+        .{ .device = "iPhone Air", .runtime = "27.2", .made = "com.apple.CoreSimulator.SimDeviceType.iPhone-Air " ++ fx.runtime },
+    }) |case| {
+        var fake: Fake = undefined;
+        try fake.init(.{ .devices_json = fx.own_simulator, .device = case.device, .runtime = case.runtime });
+        defer fake.deinit();
+        const result = try fake.launched(try fake.opts());
+        const calls = try fake.calls();
+        try std.testing.expectEqual(@as(usize, 1), count(calls, try fake.line("xcrun simctl create " ++ fx.template_name ++ " {s}", .{case.made})));
+        try std.testing.expectEqual(@as(usize, 1), count(calls, "xcrun simctl clone " ++ fx.template_udid ++ " Acme live"));
+        try std.testing.expect(field(result, "fresh").bool);
+    }
+}
+
+test "a device type or iOS version that no available runtime has stops sim before it makes anything, naming what the config asks for" {
+    var fake: Fake = undefined;
+    try fake.init(.{ .device = "iPad Air 11-inch (M3)", .runtime = "27" });
+    defer fake.deinit();
+    try expectMentions(try fake.refused(try fake.opts(), code.no_simulator, "no_simulator"), &.{ "iOS 27 runtime", "\"iPad Air 11-inch (M3)\"", "Xcode" });
+    try std.testing.expectEqual(@as(usize, 0), count(try fake.calls(), "xcrun simctl create"));
+}
+
+test "a simulator with the run's name on the runtime it picks but of another device type is shut down, deleted and cloned again, and a device_changed note says so" {
+    const other_type = "{\"udid\":\"" ++ fx.sibling_udid ++ "\",\"name\":\"Acme live\",\"state\":\"Booted\",\"isAvailable\":true,\"deviceTypeIdentifier\":\"com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro\"}";
+    var fake: Fake = undefined;
+    try fake.init(.{ .devices_json = comptime fx.listed(other_type ++ "," ++ fx.template_entry) });
+    defer fake.deinit();
+    const result = try fake.launched(try fake.opts());
+
+    const calls = try fake.calls();
+    const shutdown = position(calls, "xcrun simctl shutdown " ++ fx.sibling_udid, 0).?;
+    const deleted = position(calls, "xcrun simctl delete " ++ fx.sibling_udid, shutdown).?;
+    try std.testing.expect(position(calls, "xcrun simctl clone " ++ fx.template_udid ++ " Acme live", deleted) != null);
+    try std.testing.expectEqualStrings(fx.udid, field(result, "udid").string);
+    try std.testing.expect(field(result, "fresh").bool);
+    try expectMentions(fake.err, &.{"pfxrun: deleted simulator Acme live: its device type is iPhone-17-Pro, and this run picks iPhone 18 Pro; making it again\n"});
+
+    try fake.reset();
+    var o = try fake.opts();
+    o.events = true;
+    try std.testing.expectEqual(@as(u8, 0), fake.sim(o));
+    var noted: ?std.json.ObjectMap = null;
+    var lines = std.mem.splitScalar(u8, trim(fake.err), '\n');
+    while (lines.next()) |text| {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, fake.arena, text, .{});
+        if (value.object.get("note")) |kind| {
+            if (eql(kind.string, "device_changed")) noted = value.object;
+        }
+    }
+    const note = noted orelse {
+        std.debug.print("no device_changed event, so a caller reading the events never learns its simulator was replaced:\n{s}\n", .{fake.err});
+        return error.TestUnexpectedResult;
+    };
+    try std.testing.expectEqualStrings("simulator", field(note, "step").string);
+    const values = field(note, "values").object;
+    try std.testing.expectEqualStrings(fx.sibling_udid, field(values, "udid").string);
+    try std.testing.expectEqualStrings("com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro", field(values, "from").string);
+    try std.testing.expectEqualStrings(fx.device_type, field(values, "to").string);
+}
+
+test "a simulator with the run's name whose device type simctl does not report is used as it is, never deleted on a guess" {
+    var fake: Fake = undefined;
+    try fake.init(.{ .devices_json = comptime fx.listed("{\"udid\":\"" ++ fx.udid ++ "\",\"name\":\"Acme live\",\"state\":\"Shutdown\",\"isAvailable\":true}") });
+    defer fake.deinit();
+    const result = try fake.launched(try fake.opts());
+    try std.testing.expect(!field(result, "fresh").bool);
+    const calls = try fake.calls();
+    try std.testing.expectEqual(@as(usize, 0), count(calls, "xcrun simctl delete "));
+    try std.testing.expectEqual(@as(usize, 0), count(calls, "xcrun simctl clone "));
+    try expectAbsent(fake.err, &.{"its device type is"});
+}
+
+test "--build with build.workspace builds it with -workspace instead of -project, and a checkout without that workspace stops sim naming it" {
+    var fake: Fake = undefined;
+    try fake.init(.{ .devices_json = fx.branch_simulator, .workspace = "Acme.xcworkspace" });
+    defer fake.deinit();
+    try fake.write("checkout/Acme.xcworkspace/contents.xcworkspacedata", "<Workspace version = \"1.0\"></Workspace>\n");
+    try fake.repo(.branch);
+    _ = try fake.launched(try fake.buildOpts());
+    const calls = try fake.calls();
+    const build = calls[position(calls, "xcodebuild ", 0).?];
+    try std.testing.expect(std.mem.startsWith(u8, build, "xcodebuild -workspace Acme.xcworkspace -scheme App -configuration Debug "));
+    try expectAbsent(build, &.{"-project"});
+
+    try fake.tmp.dir.deleteTree(fx.io, "checkout/Acme.xcworkspace");
+    try fake.reset();
+    try expectMentions(try fake.refused(try fake.buildOpts(), code.input_invalid, "config_invalid"), &.{ "Acme.xcworkspace", fake.checkout });
+    try std.testing.expectEqual(@as(usize, 0), count(try fake.calls(), "xcrun "));
+}
+
+test "--build with build.configuration builds that configuration and installs the app from that configuration's products folder" {
+    var fake: Fake = undefined;
+    try fake.init(.{ .devices_json = fx.branch_simulator, .configuration = "Release" });
+    defer fake.deinit();
+    try fake.repo(.branch);
+    const result = try fake.launched(try fake.buildOpts());
+    const app = try fake.line("{s}/DerivedData/Build/Products/Release-iphonesimulator/Acme.app", .{fake.checkout});
+
+    const calls = try fake.calls();
+    try expectMentions(calls[position(calls, "xcodebuild ", 0).?], &.{" -configuration Release -destination "});
+    try std.testing.expectEqual(@as(usize, 1), count(calls, try fake.line("xcrun simctl install " ++ fx.udid ++ " {s}", .{app})));
+    try std.testing.expectEqualStrings(app, field(result, "app").string);
+    try std.testing.expectEqual(@as(usize, 0), mentioning(calls, "Debug"));
 }
 
 const Background = struct {
