@@ -18,7 +18,7 @@ case "${1:-}" in
 esac
 
 if [ "$(uname -sm)" != "Darwin arm64" ]; then
-  echo "The released pfxrun runs on a Mac with Apple Silicon. Elsewhere, build it from source: https://github.com/$repo#build" >&2
+  echo "The released pfxrun runs on a Mac with Apple Silicon. Elsewhere, build it from source: https://github.com/$repo#build-from-source" >&2
   exit 1
 fi
 
