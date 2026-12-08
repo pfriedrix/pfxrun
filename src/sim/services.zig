@@ -29,6 +29,15 @@ pub fn kept(arena: Allocator, text: []const u8) Allocator.Error!?[]const []const
     return disabled.items;
 }
 
+pub fn document(arena: Allocator, disabled: []const []const u8) Allocator.Error![]const u8 {
+    var object: std.json.ObjectMap = .empty;
+    for (disabled) |service| try object.put(arena, service, .{ .bool = true });
+    return plist.document(arena, object) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Malformed => unreachable,
+    };
+}
+
 pub fn listPath(arena: Allocator, launchd_dir: []const u8, udid: []const u8) Allocator.Error![]const u8 {
     const folder = try std.fmt.allocPrint(arena, "com.apple.CoreSimulator.SimDevice.{s}", .{udid});
     return std.fs.path.join(arena, &.{ launchd_dir, folder, "disabled.plist" });
@@ -88,6 +97,20 @@ test "the list launchd keeps for a simulator gives the services set to true, and
     try std.testing.expectEqualStrings("com.example.indexer", found[0]);
     try std.testing.expect(try kept(arena, "not a plist") == null);
     try std.testing.expectEqualStrings("/private/var/tmp/com.apple.CoreSimulator.SimDevice.AAAA/disabled.plist", try listPath(arena, "/private/var/tmp", "AAAA"));
+}
+
+test "the list written for a simulator before it boots reads back as exactly the services it names" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const written = try document(arena, &.{ "com.apple.weatherd", "com.example.a&b" });
+    const back = (try kept(arena, written)).?;
+    if (!(try drift(arena, &.{ "com.apple.weatherd", "com.example.a&b" }, back)).none()) {
+        std.debug.print("the seeded list does not read back as written, so the clone boots with other services than its run wants:\n{s}\n", .{written});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(@as(usize, 0), (try kept(arena, try document(arena, &.{}))).?.len);
 }
 
 test "a drift names what to disable and what to enable again, and none when the lists hold the same services in any order" {

@@ -14,6 +14,8 @@ const plist = @import("../sim/plist.zig");
 const record = @import("../sim/record.zig");
 const report_mod = @import("../sim/report.zig");
 const services = @import("../sim/services.zig");
+const capabilities = @import("../sim/capabilities.zig");
+const needs_mod = @import("../sim/needs.zig");
 
 const Report = report_mod.Report;
 const Step = report_mod.Step;
@@ -102,6 +104,7 @@ const kinds = struct {
     const config_invalid: Kind = .{ .status = code.input_invalid, .name = "config_invalid" };
     const defaults_invalid: Kind = .{ .status = code.input_invalid, .name = "defaults_invalid" };
     const app_invalid: Kind = .{ .status = code.input_invalid, .name = "app_invalid" };
+    const needs_invalid: Kind = .{ .status = code.input_invalid, .name = "needs_invalid" };
     const no_simulator: Kind = .{ .status = code.no_simulator, .name = "no_simulator" };
     const simulator_failed: Kind = .{ .status = code.simulator_failed, .name = "simulator_failed" };
     const release_failed: Kind = .{ .status = code.release_failed, .name = "release_failed" };
@@ -218,6 +221,7 @@ const Launched = struct {
     app: []const u8,
     source: Source,
     fresh: bool,
+    needs: ?[]const []const u8,
     pid: ?i64,
     seconds: f64,
     steps: []const report_mod.Timed,
@@ -302,6 +306,8 @@ const Session = struct {
     config: config_mod.Config = undefined,
     config_path: []const u8 = "",
     products_lock: ?Io.File = null,
+    base_services: ?[]const []const u8 = null,
+    run_services: ?[]const []const u8 = null,
 
     fn fail(self: *Session, kind: Kind, comptime fmt: []const u8, args: anytype) Error {
         self.failure = .{ .kind = kind, .message = try std.fmt.allocPrint(self.arena, fmt, args) };
@@ -333,6 +339,9 @@ const Session = struct {
         } else null;
         const local = if (opts.app) |given| try self.localApp(given) else null;
         const checkout = if (opts.build) try self.located() else null;
+        const needs = if (checkout) |c| try self.taskNeeds(c.root) else null;
+        self.base_services = try self.config.simulator.services(self.arena);
+        self.run_services = if (self.base_services) |base_list| if (needs) |words| try capabilities.without(self.arena, base_list, try capabilities.expand(self.arena, words)) else base_list else null;
 
         const base = self.config.simulator.name;
         if (checkout) |c| record.write(self.arena, self.io, self.cache, c.main, base) catch {};
@@ -350,7 +359,7 @@ const Session = struct {
             try self.simctl(kinds.simulator_failed, &.{ "bootstatus", udid, "-b" });
         }
         if (opts.udid == null) {
-            if (self.config.simulator.disabled_services) |list| try self.settleServices(udid, list);
+            if (self.run_services) |list| try self.settleServices(udid, list);
         }
         var container: ?[]const u8 = null;
         const fresh = fresh: {
@@ -389,6 +398,7 @@ const Session = struct {
             .app = got.path,
             .source = got.source,
             .fresh = fresh,
+            .needs = needs,
             .pid = pid,
             .seconds = self.report.total(),
             .steps = self.report.timed.items,
@@ -492,7 +502,7 @@ const Session = struct {
         try self.makeDirectory(self.cache);
         const lock = try self.lockFile(try std.fs.path.join(self.arena, &.{ self.cache, "simulator-template.lock" }), .wait_template, "waiting for another pfxrun sim to prepare template {s}", .{template}, .{ .template = template });
         defer lock.close(self.io);
-        const wanted = self.config.simulator.disabled_services;
+        const wanted = self.base_services;
         var found: ?devices.Device = null;
         for (try self.listedDevices()) |device| {
             if (!eql(device.name, template)) continue;
@@ -511,7 +521,7 @@ const Session = struct {
             defer self.end();
             break :udid (try self.checked(kinds.simulator_failed, .xcrun, &.{ "simctl", "clone", source, name })).text();
         };
-        if (wanted != null) try self.seedServices(source, udid);
+        if (self.run_services) |list| try self.seedServices(udid, list);
         return udid;
     }
 
@@ -565,11 +575,29 @@ const Session = struct {
         return services.kept(self.arena, text);
     }
 
-    fn seedServices(self: *Session, template: []const u8, udid: []const u8) Error!void {
+    fn seedServices(self: *Session, udid: []const u8, wanted: []const []const u8) Error!void {
         const to = try services.listPath(self.arena, self.opts.launchd_dir, udid);
         const folder = std.fs.path.dirname(to) orelse return;
         Io.Dir.cwd().createDirPath(self.io, folder) catch return;
-        Io.Dir.copyFile(Io.Dir.cwd(), try services.listPath(self.arena, self.opts.launchd_dir, template), Io.Dir.cwd(), to, self.io, .{}) catch return;
+        const body = try services.document(self.arena, wanted);
+        Io.Dir.cwd().writeFile(self.io, .{ .sub_path = to, .data = body }) catch return;
+    }
+
+    fn taskNeeds(self: *Session, root: []const u8) Error![]const []const u8 {
+        const file = try needs_mod.path(self.arena, root);
+        const read = needs_mod.read(self.arena, self.io, root) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Unreadable => return self.fail(kinds.needs_invalid, "{s} cannot be read.", .{file}),
+        };
+        return switch (read) {
+            .listed => |words| words,
+            .unknown => |words| self.fail(kinds.needs_invalid, "{s} names {s}, which {s} not a capability or a service name. The capabilities are {s}; `pfxrun needs` lists what each brings back.", .{
+                file,
+                try std.mem.join(self.arena, ", ", words),
+                if (words.len == 1) "is" else "are",
+                try std.mem.join(self.arena, ", ", try capabilities.names(self.arena)),
+            }),
+        };
     }
 
     fn deleteLeftovers(self: *Session, listed: []const devices.Device, root: []const u8, own: []const u8) Error!void {
@@ -1367,6 +1395,7 @@ const Knobs = struct {
     configuration: ?[]const u8 = null,
     device: ?[]const u8 = null,
     runtime: ?[]const u8 = null,
+    without: ?[]const u8 = null,
 };
 
 const xcrun_script =
@@ -1660,6 +1689,7 @@ const Fake = struct {
         try text.appendSlice(a, "},\"simulator\":{\"name\":\"Acme live\",\"min_ios\":17");
         if (self.knobs.device) |device| try text.print(a, ",\"device\":\"{s}\"", .{device});
         if (self.knobs.runtime) |runtime| try text.print(a, ",\"runtime\":\"{s}\"", .{runtime});
+        if (self.knobs.without) |without| try text.print(a, ",\"without\":{s}", .{without});
         if (self.knobs.services) try text.appendSlice(a, ",\"disabled_services\":[\"com.example.indexer\",\"com.example.tips\",\"com.example.weather\"]");
         try text.appendSlice(a, "}");
         if (self.knobs.storekit) try text.appendSlice(a, ",\"storekit\":\"Products.storekit\"");
@@ -1678,6 +1708,24 @@ const Fake = struct {
     fn write(self: *Fake, sub: []const u8, data: []const u8) !void {
         if (std.fs.path.dirname(sub)) |parent| try self.tmp.dir.createDirPath(fx.io, parent);
         try self.tmp.dir.writeFile(fx.io, .{ .sub_path = sub, .data = data });
+    }
+
+    fn expectSameServices(self: *Fake, expected: []const u8, actual: []const u8) !void {
+        const want = (try services.kept(self.arena, try self.read(expected))) orelse return error.TestUnexpectedResult;
+        const got = (try services.kept(self.arena, try self.read(actual))) orelse return error.TestUnexpectedResult;
+        if (!(try services.drift(self.arena, want, got)).none()) {
+            std.debug.print("{s} keeps other services disabled than {s}, so it boots unlike the run wants\n", .{ actual, expected });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    fn expectKept(self: *Fake, sub: []const u8, wanted: []const []const u8) !void {
+        const got = (try services.kept(self.arena, try self.read(sub))) orelse return error.TestUnexpectedResult;
+        if (!(try services.drift(self.arena, wanted, got)).none()) {
+            std.debug.print("{s} keeps other services disabled than the run wants, so the simulator boots with the wrong ones on:\n", .{sub});
+            for (got) |service| std.debug.print("  {s}\n", .{service});
+            return error.TestUnexpectedResult;
+        }
     }
 
     fn read(self: *Fake, sub: []const u8) ![]const u8 {
@@ -2475,7 +2523,7 @@ test "a new simulator is a clone of the app's template, made first when there is
     try std.testing.expectEqual(@as(usize, 1), count(calls, "xcrun simctl create "));
     try std.testing.expectEqual(@as(usize, 1), count(calls, fx.print_disabled));
     try std.testing.expectEqual(@as(usize, 0), count(calls, fx.launchctl ++ "disable"));
-    try std.testing.expectEqualStrings(try fake.read(fx.template_state), try fake.read(fx.clone_state));
+    try fake.expectSameServices(fx.template_state, fx.clone_state);
     try std.testing.expect(!try lockHeld(try fake.path(fx.template_lock)));
     try expectInOrder(fake.err, &.{
         "pfxrun: looking for simulator Acme live…\n",
@@ -2504,7 +2552,7 @@ test "a template on the runtime and device type sim picks, whose services match 
     try std.testing.expectEqual(@as(usize, 0), count(calls, "xcrun simctl shutdown "));
     try std.testing.expectEqual(@as(usize, 0), count(calls, "xcrun simctl boot "));
     try std.testing.expectEqual(@as(usize, 0), count(calls, fx.launchctl ++ "disable"));
-    try std.testing.expectEqualStrings(try fake.read(fx.template_state), try fake.read(fx.clone_state));
+    try fake.expectSameServices(fx.template_state, fx.clone_state);
     try expectAbsent(fake.err, &.{ "creating simulator template", "disabling the simulator services" });
 }
 
@@ -2910,6 +2958,75 @@ test "on a detached HEAD --build keeps its own shut-down simulator, which no bra
     const calls = try fake.calls();
     try std.testing.expectEqual(@as(usize, 0), count(calls, "xcrun simctl delete "));
     try std.testing.expectEqual(@as(usize, 0), count(calls, "xcrun simctl clone "));
+}
+
+const full_base = [_][]const u8{ "com.apple.apsd", "com.example.indexer", "com.example.tips", "com.example.weather" };
+
+test "a new simulator of the branch starts with the project's base less what the worktree needs, so it is never rebooted for its services, while the template keeps the whole base" {
+    var fake: Fake = undefined;
+    try fake.init(.{ .services = true, .without = "[\"push\"]" });
+    defer fake.deinit();
+    try fake.repo(.branch);
+    try fake.write("checkout/.pfxrun/needs", "push\ncom.example.tips\n");
+    const result = try fake.launched(try fake.buildOpts());
+    const calls = try fake.calls();
+
+    try std.testing.expectEqual(@as(usize, 1), count(calls, "xcrun simctl clone " ++ fx.template_udid ++ " " ++ fx.branch_name));
+    try std.testing.expectEqual(@as(usize, 0), count(calls, fx.launchctl ++ "disable"));
+    try std.testing.expectEqual(@as(usize, 0), count(calls, fx.launchctl ++ "enable"));
+    try std.testing.expectEqual(@as(usize, 0), count(calls, "xcrun simctl shutdown " ++ fx.udid));
+    try fake.expectKept(fx.template_state, &full_base);
+    try fake.expectKept(fx.clone_state, &.{ "com.example.indexer", "com.example.weather" });
+    const needs = field(result, "needs").array.items;
+    try std.testing.expectEqual(@as(usize, 2), needs.len);
+    try std.testing.expectEqualStrings("push", needs[0].string);
+    try std.testing.expectEqualStrings("com.example.tips", needs[1].string);
+}
+
+test "what the worktree newly needs is turned on in the branch's simulator with one reboot, and the next run finds nothing to change" {
+    var fake: Fake = undefined;
+    try fake.init(.{ .services = true, .without = "[\"push\"]", .devices_json = fx.branch_simulator, .disabled = &full_base });
+    defer fake.deinit();
+    try fake.repo(.branch);
+    try fake.write("checkout/.pfxrun/needs", "push\n");
+    _ = try fake.launched(try fake.buildOpts());
+    var calls = try fake.calls();
+    try std.testing.expectEqual(@as(usize, 1), count(calls, fx.launchctl ++ "enable system/com.apple.apsd"));
+    try std.testing.expectEqual(@as(usize, 0), count(calls, fx.launchctl ++ "disable"));
+    try std.testing.expectEqual(@as(usize, 1), count(calls, "xcrun simctl shutdown " ++ fx.udid));
+    try std.testing.expect(!fake.exists("disabled/com.apple.apsd"));
+
+    _ = try fake.launched(try fake.buildOpts());
+    calls = try fake.calls();
+    try std.testing.expectEqual(@as(usize, 1), count(calls, "xcrun simctl shutdown " ++ fx.udid));
+    try std.testing.expectEqual(@as(usize, 1), count(calls, fx.launchctl ++ "enable"));
+}
+
+test "a run without --build never reads a worktree's needs: the app's own simulator keeps the whole base and the result names no needs" {
+    var fake: Fake = undefined;
+    try fake.init(.{ .services = true, .without = "[\"push\"]", .devices_json = fx.own_simulator, .disabled = &full_base });
+    defer fake.deinit();
+    try fake.repo(.branch);
+    try fake.write("checkout/.pfxrun/needs", "push\n");
+    var o = try fake.opts();
+    o.cwd = fake.checkout;
+    const result = try fake.launched(o);
+    const calls = try fake.calls();
+    try std.testing.expectEqual(@as(usize, 0), count(calls, fx.launchctl ++ "enable"));
+    try std.testing.expectEqual(@as(usize, 0), count(calls, "xcrun simctl shutdown "));
+    try std.testing.expect(field(result, "needs") == .null);
+}
+
+test "a needs file naming a word that is not a capability stops --build with 116 before any simulator is touched, naming the word and the capabilities" {
+    var fake: Fake = undefined;
+    try fake.init(.{ .services = true, .without = "[\"push\"]", .devices_json = fx.template_simulators });
+    defer fake.deinit();
+    try fake.repo(.branch);
+    try fake.write("checkout/.pfxrun/needs", "pushes\n");
+    const message = try fake.refused(try fake.buildOpts(), code.input_invalid, "needs_invalid");
+    try expectMentions(message, &.{ "pushes", "push, location" });
+    const calls = try fake.calls();
+    try std.testing.expectEqual(@as(usize, 0), count(calls, "xcrun "));
 }
 
 test "a left-over simulator that simctl refuses to delete is noted with simctl's reason, and the app is launched all the same" {

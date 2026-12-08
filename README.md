@@ -170,6 +170,7 @@ pfxrun slots remove <n>...|--all [--dry-run|-y] [--json]
 pfxrun slots orphans [--json]
 pfxrun slots remove --orphans [<path>...] [--dry-run|-y] [--json]
 pfxrun prepare <worktree> [--json]
+pfxrun needs [add|remove|set <capability>...|clear] [--checkout <dir>] [--json]
 pfxrun forget <worktree> [--branch <name>] [--dry-run|-y] [--json]
 pfxrun forget --orphans [<path>|<udid>...] [--dry-run|-y] [--json]
 pfxrun xcodebuild <argument>...
@@ -329,7 +330,7 @@ pfxrun sim --config <file> [--build [--checkout <dir>] [--build-setting <NAME=VA
 | Flag | Meaning |
 |---|---|
 | `--config <file>` | the app's config (below); required |
-| `--build` | build the app from the checkout in a build slot instead of downloading its release |
+| `--build` | build the app from the checkout in a build slot instead of downloading its release, and run it on the branch's own simulator with what [`pfxrun needs`](#pfxrun-needs) lists turned on |
 | `--app <path>` | install this app instead of downloading its release: a `.app` folder, or a `.zip`, `.tar.gz` or `.tgz` with the `.app` at its top level; relative to the current folder. Not with `--build` |
 | `--checkout <dir>` | the checkout `--build` builds; default: the git checkout around the current folder |
 | `--build-setting <NAME=VALUE>` | appended to the build's `xcodebuild` as `NAME=VALUE`; repeatable. A caller that stamps its build (a commit, a flag) does it here |
@@ -349,7 +350,7 @@ pfxrun sim --config <file> [--build [--checkout <dir>] [--build-setting <NAME=VA
   "bundle_id": "com.example.acme",
   "app": { "repository": "example/acme", "release": "latest", "asset": "Acme.app.tar.gz" },
   "build": { "project": "Acme.xcodeproj", "scheme": "App", "derived_data": "DerivedData", "destination": "generic/platform=iOS Simulator" },
-  "simulator": { "name": "Acme live", "min_ios": 17, "disabled_services": ["com.example.indexer"] },
+  "simulator": { "name": "Acme live", "min_ios": 17, "without": "all", "disabled_services": ["com.example.indexer"] },
   "storekit": "Products.storekit"
 }
 ```
@@ -367,7 +368,8 @@ pfxrun sim --config <file> [--build [--checkout <dir>] [--build-setting <NAME=VA
 | `simulator.min_ios` | always | the oldest iOS the app runs on |
 | `simulator.device` | no | a device type by its exact simctl name (`xcrun simctl list devicetypes`), such as `iPad Air 11-inch (M3)` or `iPhone 17`; without it, the newest iPhone Pro |
 | `simulator.runtime` | no | an iOS version such as `26` or `26.2`, matched against the runtime's version up to a dot: `26` takes `26.0` and `26.2`, and `26.2` never takes `26.20`; without it, any from `min_ios` |
-| `simulator.disabled_services` | no | launchd services the app does not need, kept disabled on its simulators |
+| `simulator.without` | no | the [capabilities](#pfxrun-needs) the app's simulators run without, as a list (`["siri", "health", "games"]`) or `"all"` for every one; a word that is not a capability is refused |
+| `simulator.disabled_services` | no | launchd services by their own name, for one no capability covers; kept disabled beside `without`'s |
 | `storekit` | no | a StoreKit configuration inside the `.app`, put where StoreKit's test session reads it, so the first launch already buys locally |
 
 A config that does not fit is refused before any command runs, with every key that is missing or of the wrong type, a build that names both `project` and `workspace` or neither, and a `simulator.runtime` that is not an iOS version or is older than `min_ios`. With `--app`, neither `app` nor `build` is needed.
@@ -376,7 +378,7 @@ A config that does not fit is refused before any command runs, with every key th
 
 1. **Finds the simulator.** The newest available iOS runtime from `min_ios` with the newest iPhone Pro on it, or with `simulator.device` when the config names one; with `simulator.runtime`, only a runtime of that version counts. A simulator of the run's name on that runtime and of that device type is reused as it is. One of the run's name on that runtime but of another device type is shut down, deleted and made again, with a `device_changed` note. A new one is a clone of the app's template (below). If the clone fails, the simulator is created plain and a note says why.
 2. **Gets the app.** Without `--build` or `--app`, from the release: `gh release view` names the asset's digest (or, for an asset without one, its upload time), the app is downloaded and unpacked only when that changed, and kept in the cache. With `--app`, from the path given, before any simulator is touched: a `.app` folder is installed where it is; an archive is unpacked into the cache, again only when its size or modification time changed, and the `.app` at its top level whose `CFBundleIdentifier` is `bundle_id` is installed. A `.app` folder with another bundle id is refused. With `--build`, it is built in one of the repository's build slots, in-process, exactly as `pfxrun build --products <derived_data> -- xcodebuild …` would; the build's output goes to `<derived_data>/xcodebuild.log`, and a failed build ends the run with the log's error lines.
-3. **Boots** the simulator and, unless it came from `--udid`, makes its disabled services match `disabled_services`: disables and enables what differs and reboots it once. A simulator that forgets them across the reboot gets a note, and the run goes on.
+3. **Boots** the simulator and, unless it came from `--udid`, makes its disabled services match the base, the services of `without` and `disabled_services`, less what the worktree [needs](#pfxrun-needs) on a `--build` run: disables and enables what differs and reboots it once. A simulator that forgets them across the reboot gets a note, and the run goes on.
 4. **Installs** the app: places the StoreKit configuration, uninstalls first with `--fresh` (waiting up to 10 s for StoreKit to drop the old configuration, then placing it again), stops a running copy, installs, and waits until simctl lists the app.
 5. **Answers privacy prompts.** `tracking` is written into the simulator's TCC database while it is shut down, then the simulator boots and the answer is read back; nothing reboots when the database already holds the answer. Every other service goes through `simctl privacy`.
 6. **Writes the preferences** with `--defaults`: one `defaults export`, one `defaults import` of only the keys whose value differs, a `defaults delete` for each `null` key the preferences hold, and an export to confirm. Keys the file does not name stay as the app left them. Preferences that do not read back are written again, with a note, for up to 30 s, and then the run fails without launching.
@@ -394,7 +396,7 @@ A config that does not fit is refused before any command runs, with every key th
 
 A run with `--build` records `simulator.name` under the repository's main checkout (the same record from the checkout and from every worktree of it), which is how [`pfxrun forget`](#pfxrun-forget) later tells this repository's simulators from any other's. It also deletes the simulators of branches that are gone: a shut-down simulator named after a branch no longer in `git for-each-ref refs/heads`, or that branch's `--instance` one. It never deletes a booted simulator, the app's own, an instance without a branch or the template, and when git lists no branch it deletes nothing. `--udid` and `--instance` together are refused.
 
-**The template.** A simulator made once, on the runtime and device type a run picks, booted once to disable `disabled_services` and shut down; every new simulator is a clone of it, so it boots with the services already off. A template on another runtime or device type, or whose services no longer match the config, is deleted and made again. Runs that need it take `simulator-template.lock` in the cache, so two of them never make it twice.
+**The template.** A simulator made once, on the runtime and device type a run picks, booted once to disable the whole base and shut down; every new simulator is a clone of it, so it boots with the services already off. A new branch simulator is handed the base less what its worktree needs before its first boot, so it is not rebooted for them either. A template on another runtime or device type, or whose services no longer match the config, is deleted and made again. Runs that need it take `simulator-template.lock` in the cache, so two of them never make it twice.
 
 **Cache and locks**, in `~/Library/Caches/pfxrun/`:
 
@@ -419,13 +421,14 @@ A run that waits for a lock, a build slot or a build permit says so: a `pfxrun:`
   "app": "/Users/me/src/app/DerivedData/Build/Products/Debug-iphonesimulator/Acme.app",
   "source": { "kind": "build", "commit": "3f2c1a9e5d7b40c2a1f8e6d9c0b3a2f1e4d5c6b7", "repository": null, "release": null, "asset": null, "version": null, "path": null },
   "fresh": false,
+  "needs": ["push"],
   "pid": 4242,
   "seconds": 63.2,
   "steps": [ { "step": "simulator", "seconds": 0.4 }, { "step": "build", "seconds": 48.9 }, { "step": "boot", "seconds": 3.1 } ]
 }
 ```
 
-`source.kind` is `build` (with the checkout's `commit`), `release` (with `repository`, `release`, `asset` and the `version` it was downloaded at) or `local` (with `path`, the absolute path `--app` named; `app` is then that `.app` folder, or the `.app` unpacked from that archive). `fresh` is true when the app started with no data: a new simulator, `--fresh`, or an app that was not installed. `pid` is what `simctl launch` printed, or `null`. `steps` are the steps that ran, in order, with their seconds.
+`source.kind` is `build` (with the checkout's `commit`), `release` (with `repository`, `release`, `asset` and the `version` it was downloaded at) or `local` (with `path`, the absolute path `--app` named; `app` is then that `.app` folder, or the `.app` unpacked from that archive). `fresh` is true when the app started with no data: a new simulator, `--fresh`, or an app that was not installed. `needs` is what the worktree's [needs file](#pfxrun-needs) listed on a `--build` run, `[]` when it lists nothing, and `null` on any other run. `pid` is what `simctl launch` printed, or `null`. `steps` are the steps that ran, in order, with their seconds.
 
 **Events.** With `--events`, every stderr line is one JSON object:
 
@@ -446,7 +449,7 @@ Steps: `simulator`, `wait_template`, `template`, `template_shutdown`, `clone`, `
 | `110` | `slots_busy` | `--build`: every build slot, or every build permit, stayed busy |
 | `114` | `sync_failed` | `--build`: the build slot could not be taken or mirrored |
 | `115` | `products_failed` | `--build`: the build succeeded, but its products could not be cloned into `derived_data` |
-| `116` | `config_invalid`, `defaults_invalid`, `app_invalid` | the config or the defaults file does not fit, or the checkout has no `build.project` or `build.workspace`; or (`app_invalid`) `--app` names nothing, something that is neither a `.app` folder nor a `.zip`, `.tar.gz` or `.tgz`, an app with another bundle id, or an archive that does not unpack or holds no app with the bundle id at its top level |
+| `116` | `config_invalid`, `defaults_invalid`, `app_invalid`, `needs_invalid` | the config or the defaults file does not fit, or the checkout has no `build.project` or `build.workspace`; or (`needs_invalid`) the worktree's needs file names a word that is not a capability or a service name; or (`app_invalid`) `--app` names nothing, something that is neither a `.app` folder nor a `.zip`, `.tar.gz` or `.tgz`, an app with another bundle id, or an archive that does not unpack or holds no app with the bundle id at its top level |
 | `117` | `no_simulator` | no iOS runtime from `min_ios` (of the `simulator.runtime` version, when set) with an iPhone Pro (or with the `simulator.device`, when set), or no simulator with the `--udid` |
 | `118` | `simulator_failed` | simctl could not list, create, boot, shut down or delete the simulator |
 | `119` | `release_failed` | the release, its asset or its download (`gh` signed out, say) |
@@ -458,6 +461,70 @@ Steps: `simulator`, `wait_template`, `template`, `template_shutdown`, `clone`, `
 | `125` | `launch_failed` | the app did not launch within 60 s |
 
 **What stays with the caller.** Which preferences the app needs and their values, which privacy answers (a caller that wants a clean slate passes the `reset`s itself), the launch environment, build settings, and anything that waits for the app to be ready: `pfxrun sim` returns once `simctl launch` does. It also does not pick ports or summarise the app's state.
+
+### `pfxrun needs`
+
+Says what one task needs back on its simulator. The app's config turns a base of system services off once for every run (`simulator.without`); a task that works on push, location or Sign in with Apple turns back on only what it uses, in its own worktree, and every other task keeps the slim simulator.
+
+```
+$ pfxrun needs add push location
+✓ /Users/me/src/app.worktrees/fix-login needs back: push, location. The next `pfxrun sim --build` from it turns them on.
+```
+
+```
+pfxrun needs [add|remove|set <capability>...|clear] [--checkout <dir>] [--json]
+```
+
+| Form | What it does |
+|---|---|
+| `pfxrun needs` | lists the worktree's needs and every capability, with what it brings back |
+| `add <word>...` | adds capabilities or service names to the needs, each once |
+| `remove <word>...` | takes them away; a word that was not listed is a warning |
+| `set <word>...` | replaces the needs with these |
+| `clear` | empties them, and the simulator runs with the whole base again |
+| `--checkout <dir>` | the worktree; default: the git checkout around the current folder |
+| `--json` | print `{"worktree", "file", "needs", "capabilities": [{"name", "about", "services"}]}` |
+
+The needs live in `.pfxrun/needs` at the worktree's root, one word per line, `#` for a comment, beside a `.pfxrun/.gitignore` of `*`: git never sees the folder, so no task's needs reach a commit, and `pfxrun build` does not mirror it into a slot. A word is a capability below or a launchd service by its own name (it has a dot, `com.apple.apsd`). Any other word is refused, with every capability listed, by `pfxrun needs` with exit 1 and by `pfxrun sim --build` with 116 (`needs_invalid`) before it touches a simulator.
+
+**Only `--build` reads them.** A `--build` run has a simulator of its own, named after the branch, so its needs change no one else's. A run of the release, of `--app` or of `--udid` shares the app's simulator and keeps the base. A new branch simulator starts with the base less the needs, so its first run reboots nothing; changing the needs later costs that simulator one reboot on its next run.
+
+**For an agent.** Before working on a task that uses a capability, add it, then run as usual:
+
+```bash
+pfxrun needs add push
+pfxrun sim --config acme.json --build --json
+```
+
+| Capability | What it brings back |
+|---|---|
+| `push` | remote notifications from APNs |
+| `location` | Core Location, `simctl location`, significant places |
+| `icloud` | CloudKit, iCloud Drive, key-value store, iCloud Keychain, shared photo streams |
+| `apple-id` | an Apple Account on the device, Sign in with Apple, setup and follow-up prompts |
+| `siri` | Siri, dictation and spoken voices |
+| `shortcuts` | App Intents, App Shortcuts and the Shortcuts actions |
+| `intelligence` | Apple Intelligence, Foundation Models, Image Playground, on-device language and ML models |
+| `spotlight` | Spotlight and Core Spotlight indexing, Siri Suggestions, people and usage signals |
+| `health` | HealthKit and Fitness |
+| `home` | HomeKit |
+| `maps` | the Maps app's sync, push and destinations; MapKit itself keeps working |
+| `calls` | CallKit, FaceTime, Messages and shared Focus status |
+| `screen-time` | Screen Time, Family Controls, Managed Settings, Device Activity |
+| `wallet` | Apple Pay, Wallet passes, FinanceKit, identity in Wallet |
+| `games` | Game Center, game controllers and saved games |
+| `ads` | SKAdNetwork, AdAttributionKit and promoted content |
+| `device-check` | DeviceCheck and App Attest |
+| `watch` | a paired Apple Watch and WatchConnectivity |
+| `weather` | WeatherKit and the weather widgets |
+| `photo-analysis` | the Photos app's scene and face analysis; picking and saving photos keep working |
+| `music` | MusicKit and ShazamKit |
+| `system-assets` | downloads of system assets: languages for Translation, voices, fonts, models |
+| `system-apps` | the system's own apps and reporting: News, Tips, Mail, Find My, CarPlay, feedback, diagnostics |
+
+`pfxrun needs --json` names every service of each. Every name was checked against the launchd services of the iOS 27.2 runtime. No capability holds a service every app relies on (SpringBoard, backboardd, runningboardd, assetsd, tccd, lsd, cfprefsd, nsurlsessiond, usernotificationsd, containermanagerd, installd, chronod, splashboard), nor two that look optional and are not: with `nanoregistryd` off the simulator never finishes booting, and with `sleepd` off SpringBoard keeps a core busy.
+
+**What `"without": "all"` saves.** Measured on iOS 27.2 over the first minute after boot: 86 processes, against 117 with a hand-picked list of 128 services and 220 with none; about 25% less CPU than the former and 57% less than the latter; and a boot of about 2 s. A capability's group is a judgement from the services' names and what they do, and not every group was tried against its feature: when a feature behaves oddly on the slim simulator, add its capability, or the service by name, and run again.
 
 ### `pfxrun prepare`
 

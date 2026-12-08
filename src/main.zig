@@ -4,6 +4,7 @@ const Io = std.Io;
 const app_mod = @import("app.zig");
 const build_cmd = @import("commands/build.zig");
 const forget_cmd = @import("commands/forget.zig");
+const needs_cmd = @import("commands/needs.zig");
 const prepare_cmd = @import("commands/prepare.zig");
 const shim_cmd = @import("commands/shim.zig");
 const sim_cmd = @import("commands/sim.zig");
@@ -50,6 +51,14 @@ const usage =
     \\  shim remove              Delete that script, and only if pfxrun wrote it
     \\    --dir <dir>            the script's folder (default ~/.local/share/pfxrun/shim)
     \\    --json                 print {"dir", "path", "outcome"}
+    \\  needs [add|remove|set <capability>...|clear]
+    \\                           What this worktree's task needs back on its simulator:
+    \\                           capabilities the project's base turns off (push,
+    \\                           location, ...) that `pfxrun sim --build` from here turns
+    \\                           on again. Without an action, lists them and every
+    \\                           capability. Kept in .pfxrun/needs, which git ignores
+    \\    --checkout <dir>       the worktree (default: the one around the current folder)
+    \\    --json                 print {"worktree", "file", "needs", "capabilities"}
     \\  sim --config <file>      Get an app onto an iOS simulator and launch it: pick or
     \\                           create the app's simulator, take the app from its GitHub
     \\                           release (or build it in a slot, or take a local one),
@@ -58,7 +67,8 @@ const usage =
     \\                           progress on stderr. Exits 116-125 on its own failures
     \\                           (see the README)
     \\    --build                build the app from its checkout in a build slot instead
-    \\                           of downloading its release
+    \\                           of downloading its release, and run it on the branch's
+    \\                           own simulator with what `pfxrun needs` lists turned on
     \\    --app <path>           install this app instead of downloading its release: a
     \\                           .app folder, or a .zip, .tar.gz or .tgz holding one
     \\    --checkout <dir>       the checkout --build builds (default: the one around
@@ -192,6 +202,7 @@ fn dispatch(app: app_mod.App, args: []const []const u8) !void {
     if (eq(first, "shim")) return shim_cmd.run(app, try shimOpts(args[1..]));
     if (eq(first, "prepare")) return prepare_cmd.run(app, try prepareOpts(args[1..]));
     if (eq(first, "forget")) return forget_cmd.run(app, try forgetOpts(app.gpa, args[1..]));
+    if (eq(first, "needs")) return needs_cmd.run(app, try needsOpts(app.gpa, args[1..]));
     if (std.mem.startsWith(u8, first, "-")) return error.UnknownOption;
     return error.UnknownCommand;
 }
@@ -283,6 +294,33 @@ fn forgetOpts(gpa: std.mem.Allocator, args: []const []const u8) !forget_cmd.Opts
     }
     if (words.items.len != 1) return error.ConflictingForget;
     opts.worktree = words.items[0];
+    return opts;
+}
+
+fn needsOpts(gpa: std.mem.Allocator, args: []const []const u8) !needs_cmd.Opts {
+    var opts: needs_cmd.Opts = .{};
+    var words: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    if (args.len > 0 and !std.mem.startsWith(u8, args[0], "-")) {
+        opts.action = std.meta.stringToEnum(needs_cmd.Action, args[0]) orelse return error.NeedsAction;
+        i = 1;
+    }
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (eq(arg, "--json")) {
+            opts.json = true;
+        } else if (eq(arg, "--checkout")) {
+            if (i + 1 >= args.len or std.mem.startsWith(u8, args[i + 1], "-")) return error.MissingCheckout;
+            i += 1;
+            opts.checkout = args[i];
+        } else if (!std.mem.startsWith(u8, arg, "-")) {
+            try words.append(gpa, arg);
+        } else return error.UnknownOption;
+    }
+    const takes_words = opts.action == .set or opts.action == .add or opts.action == .remove;
+    if (takes_words and words.items.len == 0) return error.NeedsWords;
+    if (!takes_words and words.items.len > 0) return error.NeedsAction;
+    opts.words = words.items;
     return opts;
 }
 
@@ -558,6 +596,31 @@ test "pfxrun sim reads --app's path as the app to install, and --app without a p
     try std.testing.expect(std.mem.indexOf(u8, missing.wrong, "--app <path>") != null);
 }
 
+test "needs lists without an action, takes add, remove and set with words and clear without, and a word alone is not an action" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const shown = try needsOpts(arena, &.{ "--checkout", "/w/fix-login", "--json" });
+    try std.testing.expectEqual(needs_cmd.Action.show, shown.action);
+    try std.testing.expectEqualStrings("/w/fix-login", shown.checkout.?);
+    try std.testing.expect(shown.json);
+
+    const added = try needsOpts(arena, &.{ "add", "push", "location" });
+    try std.testing.expectEqual(needs_cmd.Action.add, added.action);
+    try std.testing.expectEqual(@as(usize, 2), added.words.len);
+    try std.testing.expectEqual(needs_cmd.Action.clear, (try needsOpts(arena, &.{"clear"})).action);
+
+    if (needsOpts(arena, &.{"push"})) |_| {
+        std.debug.print("`pfxrun needs push` was taken, though it does not say whether push is added, removed or the whole list\n", .{});
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.NeedsAction, err);
+    try std.testing.expectError(error.NeedsWords, needsOpts(arena, &.{"remove"}));
+    try std.testing.expectError(error.NeedsAction, needsOpts(arena, &.{ "clear", "push" }));
+    try std.testing.expectError(error.MissingCheckout, needsOpts(arena, &.{ "--checkout", "--json" }));
+    try std.testing.expectError(error.UnknownOption, needsOpts(arena, &.{ "add", "push", "--yes" }));
+}
+
 test "shim takes install or remove, with a folder and --json, and nothing else" {
     const installed = try shimOpts(&.{ "install", "--dir", "/Users/me/bin", "--json" });
     try std.testing.expectEqual(shim_cmd.Action.install, installed.action);
@@ -592,6 +655,7 @@ test {
     _ = @import("ui.zig");
     _ = @import("commands/build.zig");
     _ = @import("commands/forget.zig");
+    _ = @import("commands/needs.zig");
     _ = @import("commands/prepare.zig");
     _ = @import("commands/shim.zig");
     _ = @import("commands/sim.zig");
@@ -606,6 +670,8 @@ test {
     _ = @import("sim/record.zig");
     _ = @import("sim/report.zig");
     _ = @import("sim/services.zig");
+    _ = @import("sim/capabilities.zig");
+    _ = @import("sim/needs.zig");
     _ = @import("slot/acquire.zig");
     _ = @import("slot/args.zig");
     _ = @import("slot/env.zig");
@@ -633,6 +699,9 @@ fn describe(err: anyerror) []const u8 {
         error.MissingBranch => "--branch needs the branch's name: `pfxrun forget <worktree> --branch <name>`.",
         error.ShimAction => "`pfxrun shim` takes install or remove: `pfxrun shim install [--dir <dir>]`.",
         error.MissingDir => "--dir needs a folder: `pfxrun shim install --dir <dir>`.",
+        error.NeedsAction => "`pfxrun needs` takes add, remove or set with capabilities, or clear: `pfxrun needs add push`. Alone it lists them.",
+        error.NeedsWords => "Name one capability or more: `pfxrun needs add push location`. `pfxrun needs clear` empties the list.",
+        error.MissingCheckout => "--checkout needs a folder: `pfxrun needs --checkout <dir>`.",
         error.ConflictingForget => "`pfxrun forget` takes one worktree (with --branch when it is gone), or --orphans with the folders or simulators to remove.",
         else => @errorName(err),
     };
