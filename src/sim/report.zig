@@ -31,6 +31,7 @@ pub const Note = enum {
     leftover_deleted,
     leftover_kept,
     clone_failed,
+    device_changed,
     services_differ,
     defaults_retry,
     storekit_kept,

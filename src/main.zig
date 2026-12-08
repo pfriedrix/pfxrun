@@ -32,12 +32,15 @@ const usage =
     \\                           clone failed
     \\  sim --config <file>      Get an app onto an iOS simulator and launch it: pick or
     \\                           create the app's simulator, take the app from its GitHub
-    \\                           release (or build it in a slot), boot, install, answer
-    \\                           privacy prompts, write preferences, launch. Prints the
-    \\                           simulator's UDID on stdout and progress on stderr.
-    \\                           Exits 116-125 on its own failures (see the README)
+    \\                           release (or build it in a slot, or take a local one),
+    \\                           boot, install, answer privacy prompts, write preferences,
+    \\                           launch. Prints the simulator's UDID on stdout and
+    \\                           progress on stderr. Exits 116-125 on its own failures
+    \\                           (see the README)
     \\    --build                build the app from its checkout in a build slot instead
     \\                           of downloading its release
+    \\    --app <path>           install this app instead of downloading its release: a
+    \\                           .app folder, or a .zip, .tar.gz or .tgz holding one
     \\    --checkout <dir>       the checkout --build builds (default: the one around
     \\                           the current folder)
     \\    --build-setting <K=V>  pass K=V to the build's xcodebuild; repeatable
@@ -341,6 +344,8 @@ fn simOptsOrFail(gpa: std.mem.Allocator, args: []const []const u8) std.mem.Alloc
             const value = args[i];
             if (eq(arg, "--config")) {
                 opts.config = value;
+            } else if (eq(arg, "--app")) {
+                opts.app = value;
             } else if (eq(arg, "--instance")) {
                 opts.instance = value;
             } else if (eq(arg, "--udid")) {
@@ -372,6 +377,7 @@ fn simOptsOrFail(gpa: std.mem.Allocator, args: []const []const u8) std.mem.Alloc
 
 const sim_value_flags = [_][2][]const u8{
     .{ "--config", "file" },
+    .{ "--app", "path" },
     .{ "--instance", "label" },
     .{ "--udid", "udid" },
     .{ "--checkout", "dir" },
@@ -488,6 +494,20 @@ test "forget takes one worktree, with its branch when it is gone, or --orphans w
         return error.TestUnexpectedResult;
     } else |_| {}
     try std.testing.expectError(error.ConflictingForget, forgetOpts(arena, &.{"--yes"}));
+}
+
+test "pfxrun sim reads --app's path as the app to install, and --app without a path is refused rather than taking the next flag for one" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const given = simOpts(arena, &.{ "--config", "acme.json", "--app", "/Users/me/src/app/Acme.zip", "--json" });
+    try std.testing.expectEqualStrings("/Users/me/src/app/Acme.zip", given.opts.app.?);
+    try std.testing.expectEqualStrings("acme.json", given.opts.config.?);
+    try std.testing.expect(given.opts.json and !given.opts.build);
+
+    const missing = simOpts(arena, &.{ "--config", "acme.json", "--app", "--json" });
+    try std.testing.expect(std.mem.indexOf(u8, missing.wrong, "--app <path>") != null);
 }
 
 test "the version comes from build.zig.zon as a plain semantic version, which the release tag is named after" {

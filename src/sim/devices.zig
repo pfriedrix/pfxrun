@@ -86,7 +86,13 @@ const Candidate = struct {
     device_type_name: []const u8,
 };
 
-pub fn newest(arena: Allocator, listed: []const u8, min_ios: u32) ChoiceError!Choice {
+pub const Want = struct {
+    min_ios: u32,
+    device: ?[]const u8 = null,
+    runtime: ?[]const u8 = null,
+};
+
+pub fn newest(arena: Allocator, listed: []const u8, want: Want) ChoiceError!Choice {
     const root = try parseJson(arena, listed);
     if (root != .object) return error.Unreadable;
     const runtimes = root.object.get("runtimes") orelse return error.Unreadable;
@@ -94,14 +100,19 @@ pub fn newest(arena: Allocator, listed: []const u8, min_ios: u32) ChoiceError!Ch
 
     var best: ?Candidate = null;
     for (runtimes.array.items) |item| {
-        const found = try candidate(arena, item, min_ios) orelse continue;
+        const found = try candidate(arena, item, want) orelse continue;
         if (best == null or precedes(best.?, found)) best = found;
     }
     const chosen = best orelse return error.NoSuitableRuntime;
     return .{ .runtime = chosen.runtime, .device_type = chosen.device_type, .device_type_name = chosen.device_type_name };
 }
 
-fn candidate(arena: Allocator, item: Value, min_ios: u32) ChoiceError!?Candidate {
+pub fn versionMatches(version: []const u8, wanted: []const u8) bool {
+    if (!std.mem.startsWith(u8, version, wanted)) return false;
+    return version.len == wanted.len or version[wanted.len] == '.';
+}
+
+fn candidate(arena: Allocator, item: Value, want: Want) ChoiceError!?Candidate {
     if (item != .object) return error.Unreadable;
     const runtime = item.object;
     const identifier = try required(runtime, "identifier");
@@ -117,7 +128,7 @@ fn candidate(arena: Allocator, item: Value, min_ios: u32) ChoiceError!?Candidate
                 if (device_type != .object) return error.Unreadable;
                 const type_name = try required(device_type.object, "name");
                 const type_identifier = try required(device_type.object, "identifier");
-                const model = proModel(type_name) orelse continue;
+                const model = if (want.device) |name| (if (std.mem.eql(u8, type_name, name)) @as(i64, 0) else continue) else proModel(type_name) orelse continue;
                 if (best == null or best.?.model < model) best = .{ .model = model, .identifier = type_identifier, .name = type_name };
             }
         }
@@ -125,13 +136,16 @@ fn candidate(arena: Allocator, item: Value, min_ios: u32) ChoiceError!?Candidate
 
     if (platform == null or !std.mem.eql(u8, platform.?, "iOS")) return null;
     if (!available) return null;
+    if (want.runtime) |wanted| {
+        if (!versionMatches(version_text, wanted)) return null;
+    }
     var version: std.ArrayList(i64) = .empty;
     var parts = std.mem.tokenizeScalar(u8, version_text, '.');
     while (parts.next()) |part| {
         const number = std.fmt.parseInt(i64, part, 10) catch continue;
         try version.append(arena, number);
     }
-    if (version.items.len == 0 or version.items[0] < min_ios) return null;
+    if (version.items.len == 0 or version.items[0] < want.min_ios) return null;
     const pro = best orelse return null;
     return .{ .version = version.items, .model = pro.model, .runtime = identifier, .device_type = pro.identifier, .device_type_name = pro.name };
 }
@@ -159,7 +173,7 @@ pub const old_runtime =
 ;
 
 pub const runtimes_json = "{\"runtimes\":[\n" ++ old_runtime ++ ",\n" ++
-    \\{"bundlePath":"/b","buildversion":"23F1","platform":"iOS","runtimeRoot":"/r","identifier":"com.apple.CoreSimulator.SimRuntime.iOS-26-5","version":"26.5","isInternal":false,"isAvailable":true,"name":"iOS 26.5","supportedDeviceTypes":[{"bundlePath":"/d","name":"iPhone 17 Pro","identifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro","productFamily":"iPhone"}]},
+    \\{"bundlePath":"/b","buildversion":"23F1","platform":"iOS","runtimeRoot":"/r","identifier":"com.apple.CoreSimulator.SimRuntime.iOS-26-5","version":"26.5","isInternal":false,"isAvailable":true,"name":"iOS 26.5","supportedDeviceTypes":[{"bundlePath":"/d","name":"iPhone 17 Pro","identifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro","productFamily":"iPhone"},{"bundlePath":"/d","name":"iPad Air 11-inch (M3)","identifier":"com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M3","productFamily":"iPad"}]},
     \\{"bundlePath":"/b","buildversion":"24C1","platform":"iOS","runtimeRoot":"/r","identifier":"com.apple.CoreSimulator.SimRuntime.iOS-27-2","version":"27.2","isInternal":false,"isAvailable":true,"name":"iOS 27.2","supportedDeviceTypes":[{"bundlePath":"/d","name":"iPhone 17 Pro","identifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro","productFamily":"iPhone"},{"bundlePath":"/d","name":"iPhone 18 Pro","identifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro","productFamily":"iPhone"},{"bundlePath":"/d","name":"iPhone Air","identifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-Air","productFamily":"iPhone"}]},
     \\{"bundlePath":"/b","buildversion":"24C2","platform":"iOS","runtimeRoot":"/r","identifier":"com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4","version":"27.2","isInternal":false,"isAvailable":true,"name":"iOS 27.2","supportedDeviceTypes":[{"bundlePath":"/d","name":"iPhone Duo","identifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-Duo","productFamily":"iPhone"}]},
     \\{"bundlePath":"/b","buildversion":"24D1","platform":"iOS","runtimeRoot":"/r","identifier":"com.apple.CoreSimulator.SimRuntime.iOS-27-3","version":"27.3","isInternal":false,"isAvailable":false,"name":"iOS 27.3","supportedDeviceTypes":[{"bundlePath":"/d","name":"iPhone 18 Pro","identifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro","productFamily":"iPhone"}]},
@@ -171,7 +185,7 @@ test "of the installed runtimes the newest available iOS from the minimum with t
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
 
-    const choice = try newest(arena_state.allocator(), runtimes_json, 17);
+    const choice = try newest(arena_state.allocator(), runtimes_json, .{ .min_ios = 17 });
     try std.testing.expectEqualStrings("com.apple.CoreSimulator.SimRuntime.iOS-27-2", choice.runtime);
     try std.testing.expectEqualStrings("iPhone 18 Pro", choice.device_type_name);
     try std.testing.expectEqualStrings("com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro", choice.device_type);
@@ -183,11 +197,11 @@ test "without an iOS from the minimum no simulator is chosen, and a list that is
     const arena = arena_state.allocator();
 
     const only_old = "{\"runtimes\":[" ++ old_runtime ++ "]}";
-    try std.testing.expectError(error.NoSuitableRuntime, newest(arena, only_old, 17));
-    try std.testing.expectError(error.NoSuitableRuntime, newest(arena, runtimes_json, 28));
-    try std.testing.expectEqualStrings("com.apple.CoreSimulator.SimRuntime.iOS-16-4", (try newest(arena, only_old, 16)).runtime);
-    try std.testing.expectError(error.Unreadable, newest(arena, "== Runtimes ==\niOS 27.2 (27.2 - 24C1)", 17));
-    try std.testing.expectError(error.Unreadable, newest(arena, "{\"runtimes\":[{\"version\":\"27.2\",\"isAvailable\":true}]}", 17));
+    try std.testing.expectError(error.NoSuitableRuntime, newest(arena, only_old, .{ .min_ios = 17 }));
+    try std.testing.expectError(error.NoSuitableRuntime, newest(arena, runtimes_json, .{ .min_ios = 28 }));
+    try std.testing.expectEqualStrings("com.apple.CoreSimulator.SimRuntime.iOS-16-4", (try newest(arena, only_old, .{ .min_ios = 16 })).runtime);
+    try std.testing.expectError(error.Unreadable, newest(arena, "== Runtimes ==\niOS 27.2 (27.2 - 24C1)", .{ .min_ios = 17 }));
+    try std.testing.expectError(error.Unreadable, newest(arena, "{\"runtimes\":[{\"version\":\"27.2\",\"isAvailable\":true}]}", .{ .min_ios = 17 }));
 }
 
 test "runtimes of the same version are told apart by the newest iPhone Pro each supports" {
@@ -201,9 +215,55 @@ test "runtimes of the same version are told apart by the newest iPhone Pro each 
         \\{"identifier":"rt.c","version":"27.1.9","platform":"iOS","isAvailable":true,"supportedDeviceTypes":[{"name":"iPhone 20 Pro","identifier":"dt.20"}]}
         \\]}
     ;
-    const choice = try newest(arena_state.allocator(), text, 17);
+    const choice = try newest(arena_state.allocator(), text, .{ .min_ios = 17 });
     try std.testing.expectEqualStrings("rt.b", choice.runtime);
     try std.testing.expectEqualStrings("dt.19", choice.device_type);
+}
+
+test "a device type the config names by its exact name picks the newest runtime that supports it, even an older one than an iPhone Pro would get" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ipad = try newest(arena, runtimes_json, .{ .min_ios = 17, .device = "iPad Air 11-inch (M3)" });
+    try std.testing.expectEqualStrings("com.apple.CoreSimulator.SimRuntime.iOS-26-5", ipad.runtime);
+    try std.testing.expectEqualStrings("com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M3", ipad.device_type);
+    try std.testing.expectEqualStrings("iPad Air 11-inch (M3)", ipad.device_type_name);
+
+    const air = try newest(arena, runtimes_json, .{ .min_ios = 17, .device = "iPhone Air" });
+    try std.testing.expectEqualStrings("com.apple.CoreSimulator.SimRuntime.iOS-27-2", air.runtime);
+    try std.testing.expectEqualStrings("com.apple.CoreSimulator.SimDeviceType.iPhone-Air", air.device_type);
+
+    try std.testing.expectError(error.NoSuitableRuntime, newest(arena, runtimes_json, .{ .min_ios = 17, .device = "iPad Air" }));
+    try std.testing.expectError(error.NoSuitableRuntime, newest(arena, runtimes_json, .{ .min_ios = 27, .device = "iPad Air 11-inch (M3)" }));
+}
+
+test "an iOS version the config names matches a runtime's version up to a dot, so 26 takes 26.0 and 26.2 but 26.2 never takes 26.20" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expect(versionMatches("26.0", "26"));
+    try std.testing.expect(versionMatches("26.2", "26.2"));
+    try std.testing.expect(versionMatches("26.2.1", "26.2"));
+    try std.testing.expect(!versionMatches("26.20", "26.2"));
+    try std.testing.expect(!versionMatches("260.1", "26"));
+    try std.testing.expect(!versionMatches("26", "26.0"));
+
+    const text =
+        \\{"runtimes":[
+        \\{"identifier":"rt.26-2","version":"26.2","platform":"iOS","isAvailable":true,"supportedDeviceTypes":[{"name":"iPhone 17 Pro","identifier":"dt.17"}]},
+        \\{"identifier":"rt.26-20","version":"26.20","platform":"iOS","isAvailable":true,"supportedDeviceTypes":[{"name":"iPhone 17 Pro","identifier":"dt.17"}]},
+        \\{"identifier":"rt.27-1","version":"27.1","platform":"iOS","isAvailable":true,"supportedDeviceTypes":[{"name":"iPhone 18 Pro","identifier":"dt.18"}]}
+        \\]}
+    ;
+    try std.testing.expectEqualStrings("rt.26-2", (try newest(arena, text, .{ .min_ios = 17, .runtime = "26.2" })).runtime);
+    try std.testing.expectEqualStrings("rt.26-20", (try newest(arena, text, .{ .min_ios = 17, .runtime = "26" })).runtime);
+    try std.testing.expectEqualStrings("rt.27-1", (try newest(arena, text, .{ .min_ios = 17 })).runtime);
+    try std.testing.expectEqualStrings("com.apple.CoreSimulator.SimRuntime.iOS-27-2", (try newest(arena, runtimes_json, .{ .min_ios = 17, .runtime = "27" })).runtime);
+    try std.testing.expectEqualStrings("com.apple.CoreSimulator.SimRuntime.iOS-26-5", (try newest(arena, runtimes_json, .{ .min_ios = 17, .runtime = "26", .device = "iPhone 17 Pro" })).runtime);
+    try std.testing.expectError(error.NoSuitableRuntime, newest(arena, runtimes_json, .{ .min_ios = 17, .runtime = "27.3" }));
+    try std.testing.expectError(error.NoSuitableRuntime, newest(arena, runtimes_json, .{ .min_ios = 17, .runtime = "26", .device = "iPhone 18 Pro" }));
 }
 
 test "simctl's device list gives every device with its runtime, type, state and whether it is available, and other output is unreadable" {
