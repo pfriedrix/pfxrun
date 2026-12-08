@@ -190,6 +190,15 @@ Do not "simplify" `build.zig`'s separate `test_mod`: reusing the executable's mo
   steps) and a `ui.failure` sink (a refusal's reason comes back as text), so none of `build`'s
   own lines land in `sim`'s JSON or events. `build`'s exit code comes back as `sim`'s when the
   build refused; a failed `xcodebuild` is `120`.
+- **`pfxrun xcodebuild` runs `/usr/bin/xcodebuild` by its absolute path, never through `PATH`.**
+  The shim `pfxrun shim install` writes is an `xcodebuild` on `PATH`, so a lookup finds the shim and
+  pfxrun calls itself without end. Tests pass a fake through `Opts.xcodebuild`.
+- **xcodebuild takes `-derivedDataPath` only beside `-scheme`, `-testProductsPath` or `-xctestrun`.**
+  Without them it builds targets into the project's own `build` folder and fails when given one, so
+  `args.takesDerivedDataPath` sends such a call around the slot. Checked against a real Xcode, as was
+  where a direct `xcodebuild -showBuildSettings` looks for products: `<root>/<packages.folderName>`,
+  or `<setting>/<stem>` with a workspace-relative setting, both from `packages.place`. That is where
+  `pfxrun xcodebuild` clones them; a folder computed any other way leaves the app where no tool looks.
 - **Exit codes 101–125 are a contract.** Callers that forward to pfxrun tell its own failure
   from the command's by them, so a number keeps its meaning. A new failure gets a new number,
   never a reused one.
