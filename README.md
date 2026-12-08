@@ -15,11 +15,95 @@ pfxrun: slot 1: synced 3 changed files in 148ms
 pfxrun: slot 1: xcodebuild exited 0 after 22.2s
 ```
 
-`pfxrun sim` then gets the app onto its own iOS simulator and launches it: a simulator per branch, cloned from a slimmed template, with the released app or one built in a slot, and the privacy answers and preferences a caller asks for.
+`pfxrun sim` then gets the app onto its own iOS simulator and launches it: a simulator per branch, cloned from a slimmed template, with the released app, a build from a slot or an `.app` you already have, and the privacy answers and preferences a caller asks for.
 
 `pfxrun prepare` and `pfxrun forget` look after a worktree's Xcode state at both ends of its life: a new worktree gets the main checkout's resolved Swift packages as an APFS clone, and a worktree on its way out takes its DerivedData and its branch's simulators with it.
 
-A single small binary with no runtime, for macOS. It shells out to `git` and `du`, `pfxrun sim` to `xcrun`, `gh`, `tar`, `plutil` and `sqlite3`, and `pfxrun prepare` and `forget` to `defaults`, `plutil` and `xcrun`; everything else is the Zig standard library.
+A single small binary with no runtime, for macOS. It shells out to `git` and `du`, `pfxrun sim` to `xcrun`, `tar`, `plutil` and `sqlite3` (and `gh` for an app from a GitHub release), and `pfxrun prepare` and `forget` to `defaults`, `plutil` and `xcrun`; everything else is the Zig standard library.
+
+## Is it for you?
+
+pfxrun is for someone who keeps several git worktrees of one Xcode project at once, by hand or because coding agents work in parallel, and wants each of them to build and run like the main checkout does.
+
+| You | What helps |
+|---|---|
+| build from the terminal, a script, a git hook or a coding agent | [`pfxrun build`](#pfxrun-build): a warm build from any worktree |
+| use a tool that runs plain `xcodebuild` (an editor extension, fastlane) | [`pfxrun xcodebuild`](#pfxrun-xcodebuild-and-the-shim) through the shim, which you turn on yourself |
+| build from the Xcode window | [`pfxrun prepare`](#pfxrun-prepare) and [`pfxrun forget`](#pfxrun-forget): a new worktree's packages in a second, the gigabytes back when it goes. The Xcode window itself never builds in a slot |
+| run the app on a simulator from a script, a test runner or an agent | [`pfxrun sim`](#pfxrun-sim): a simulator per branch, with the app from a release, a file or a build |
+| work in one checkout, without worktrees | nothing here: Xcode's own incremental build already serves one checkout |
+
+It needs a Mac with Apple Silicon, Xcode and git. A slot costs disk: see [What it costs](#what-it-costs).
+
+## Install
+
+With Homebrew:
+
+```sh
+brew install pfriedrix/tap/pfxrun
+```
+
+Or without it:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/pfriedrix/pfxrun/master/install.sh | bash
+```
+
+- `install.sh` puts the binary into `~/.local/libexec/pfxrun`, links `~/bin/pfxrun` to it, and adds `~/bin` to `PATH` if it is not there yet. It checks the download against the release's SHA-256 first and installs nothing when they differ.
+- Running it again updates; `brew upgrade pfxrun` does the same for Homebrew.
+- `| bash -s -- v0.2.0` installs that version, and `| bash -s -- --edge` the latest build of `master`.
+- When another `pfxrun` comes earlier on `PATH` (Homebrew's, or a checkout's `zig-out`), the script names it and leaves it alone, and that one keeps answering until it goes.
+- Releases are built for Apple Silicon on macOS 15 and run on that macOS or later. macOS 26 is the last release for Intel Macs, so there is no Intel binary; on one, [build from source](#build).
+- Download with `curl` or Homebrew, not a browser: a browser marks the file as quarantined, and macOS will not run an unsigned binary marked so.
+
+## Quick start
+
+From a repository with an Xcode project, scheme `App`:
+
+```sh
+cd /Users/me/src/app
+git worktree add ../app.worktrees/fix-login -b fix-login
+pfxrun prepare ../app.worktrees/fix-login       # Swift packages cloned from this checkout
+
+cd ../app.worktrees/fix-login
+pfxrun build -- xcodebuild -scheme App -destination 'generic/platform=iOS Simulator' build
+# edit, build again: only what changed compiles
+
+cd /Users/me/src/app
+pfxrun forget ../app.worktrees/fix-login --yes  # its DerivedData and simulators
+git worktree remove ../app.worktrees/fix-login
+```
+
+The first `pfxrun build` in a repository fills slot 1 the way any first build does; from then on every worktree of the repository starts warm. To see the app as well, write [a config](#pfxrun-sim) and run `pfxrun sim --config acme.json --build`.
+
+## Use it from
+
+- **A Makefile or justfile**, so everyone runs the same command:
+
+  ```make
+  build:
+  	pfxrun build -- xcodebuild -scheme App -destination 'generic/platform=iOS Simulator' build
+  test:
+  	pfxrun build -- xcodebuild -scheme App -destination 'platform=iOS Simulator,name=iPhone 17 Pro' test
+  ```
+
+- **A git hook**, where a cold build would make every commit wait. In `.git/hooks/pre-commit`:
+
+  ```sh
+  pfxrun build -- swift build --package-path Packages/Core
+  ```
+
+- **A coding agent**, with a line in its instructions (`CLAUDE.md`, `AGENTS.md`):
+
+  > Build and test with `pfxrun build -- xcodebuild …`, never plain `xcodebuild`, and pass no `-derivedDataPath`: the slot keeps its own. To see the app, run `pfxrun sim --config acme.json --build`.
+
+- **A VS Code task** in `.vscode/tasks.json`:
+
+  ```json
+  { "label": "Build (warm)", "type": "shell", "command": "pfxrun build -- xcodebuild -scheme App -destination 'generic/platform=iOS Simulator' build", "problemMatcher": [] }
+  ```
+
+- **A tool that runs `xcodebuild` itself** (an editor extension, fastlane): put [the shim](#pfxrun-xcodebuild-and-the-shim) first on that tool's `PATH`.
 
 ## What it saves
 
@@ -56,18 +140,8 @@ Before, every branch got a simulator created from scratch, which booted cold in 
 
 ### What it costs
 
-- **Disk.** A slot is a full mirror of the checkout with its own build data: three slots of that app take about 70 GB. `pfxrun slots remove` and `pfxrun slots remove --orphans` give it back.
+- **Disk.** A slot is a checkout of the repository plus its own build data, so it takes about what a worktree's DerivedData takes, and more when the project turns on Xcode's compilation cache. On the app above a slot held about 30 GB, half of it that cache, before the slots shared one. The repository's slots now share [one compilation cache](#pfxrun-build). A slot is made only when builds overlap, so builds one at a time use one slot; `slots` in [the settings](#settings) caps them, `{"slots": 1}` on a small disk. `pfxrun slots --size` says what they take, and `pfxrun slots remove` and `pfxrun slots remove --orphans` give it back. Without pfxrun, every worktree that builds grows a DerivedData of its own; with it, the slots stay as many however many worktrees there are.
 - **A slot is tied to its path.** Build records name absolute paths, so a slot moved to another folder rebuilds most of the project once.
-
-## Install
-
-Every green push to `master` publishes `pfxrun` to this repository's `latest` prerelease, built for a Mac with Apple Silicon on the CI's macOS 15 runner, so it runs on that macOS or later. The first time: `brew install gh` and `gh auth login`. After that it is one command, which also updates to the latest build:
-
-```sh
-gh api -H 'Accept: application/vnd.github.raw' repos/pfriedrix/pfxrun/contents/install.sh | bash
-```
-
-It puts the binary into `~/.local/libexec/pfxrun`, links `~/bin/pfxrun` to it, and adds `~/bin` to `PATH` if it is not there yet. When another `pfxrun` comes earlier on `PATH` (a symlink to a checkout's `zig-out`, say), the script names it and leaves it alone, and that one keeps answering until it goes. The release's asset label names the commit it was built from, and the script prints it. Download through `gh`, not a browser: a browser marks the file as quarantined, and macOS will not run an unsigned binary marked so.
 
 ## Build
 
@@ -84,14 +158,14 @@ zig build test --summary all        # unit tests
 zig build run -- slots              # run without installing
 ```
 
-`.github/workflows/ci.yml` runs the tests and the build on every pull request into `master`. It pins the Zig version and the runner image on purpose, so the gate only goes red because of a change in this repository; both pins are one-line bumps, and the Zig pin has to match this section. On a push to `master`, once both pass, it also makes the release build (`ReleaseFast`, for the M1 baseline CPU) and publishes it to `latest` for [`install.sh`](#install).
+`.github/workflows/ci.yml` runs the tests and the build on every pull request into `master`. It pins the Zig version and the runner image on purpose, so the gate only goes red because of a change in this repository; both pins are one-line bumps, and the Zig pin has to match this section. On a push to `master`, once both pass, it also makes the release build (`ReleaseFast`, for the M1 baseline CPU, with the commit in `--version`) and publishes it to the `latest` prerelease (`install.sh --edge`). When the version in `build.zig.zon` has no `v<version>` release yet, the same push publishes it as the stable release and updates the formula in [pfriedrix/homebrew-tap](https://github.com/pfriedrix/homebrew-tap): bumping the version in a merged pull request is what releases it.
 
 ## Usage
 
 ```
 pfxrun build [--products <dir>] -- <command>...
-pfxrun sim --config <file> [--build] [--fresh] [--instance <label> | --udid <udid>] [--defaults <file>] [--privacy <service>=<answer>]... [--json] [--events]
-pfxrun slots [--json]
+pfxrun sim --config <file> [--build | --app <path>] [--fresh] [--instance <label> | --udid <udid>] [--defaults <file>] [--privacy <service>=<answer>]... [--json] [--events]
+pfxrun slots [--size] [--json]
 pfxrun slots remove <n>...|--all [--dry-run|-y] [--json]
 pfxrun slots orphans [--json]
 pfxrun slots remove --orphans [<path>...] [--dry-run|-y] [--json]
@@ -133,13 +207,15 @@ pfxrun: slot 1: build products cloned into /Users/me/src/app.worktrees/fix-login
 
 **The environment is part of the build plan.** Xcode hashes the environment into it, so a variable that differs per terminal or per agent session re-plans the build in each. The command runs without git's repository variables (a hook exports `GIT_DIR`), without terminal and session variables (`OLDPWD`, `TERM_SESSION_ID`, `TMUX`, `CLAUDE_*`, `CLAUDECODE`, `ZMX_*`, `GHOSTTY_*`, …), with `PWD` set to its folder in the slot and `PFXRUN_SLOT_DERIVED_DATA` to the slot's build data.
 
-**Builds inside a build.** A `pfxrun build` started by a command already running in a slot (it sees `PFXRUN_SLOT_DERIVED_DATA`), or started from a folder inside the slot root, runs in place, in that slot, instead of taking a second one; an `xcodebuild` started by a command in a slot gets that slot's `-derivedDataPath`. `xcodebuild -version` and the other calls that need no project run directly, without a slot.
+**One compilation cache per repository.** An `xcodebuild` in a slot also gets `COMPILATION_CACHE_CAS_PATH` pointed at `CompilationCache.noindex` beside the repository's slots, unless the command names its own. For a project that turns on Xcode's compilation caching (`COMPILATION_CACHE_ENABLE_CACHING`), every slot then reads and writes one cache instead of keeping its own: a slot's first build replays what another slot already compiled, and the cache is held once rather than once per slot. Measured on a public Swift package built at two paths with caching on: the second build took 14 s instead of 32 s, and the two builds took 12% less disk together. Two builds at once write into it safely. A project without caching ignores the setting.
+
+**Builds inside a build.** A `pfxrun build` started by a command already running in a slot (it sees `PFXRUN_SLOT_DERIVED_DATA`), or started from a folder inside the slot root, runs in place, in that slot, instead of taking a second one, and an `xcodebuild` it runs gets that slot's `-derivedDataPath`. So does a plain `xcodebuild` when [the shim](#pfxrun-xcodebuild-and-the-shim) is on `PATH`; without it, an `xcodebuild` a build script runs is not pfxrun's to see. `xcodebuild -version` and the other calls that need no project run directly, without a slot.
 
 **Waiting.** One command per slot, and `slotJobs` commands at once on the machine across every repository. A waiting build prints who holds each slot, then a line a minute, and gives up after `slotWait` seconds. A slot is taken with `flock`: the lock goes with the process that held it, so a crashed build never leaves one stuck.
 
 **What it does not do.** Files the command writes into the slot's source — an updated `Package.resolved` — are named on stderr, not copied back; the next mirror puts the worktree's version back. Inputs outside the repository (`../Shared`) are not mirrored. The Xcode window does not build in a slot.
 
-**Disk.** About one DerivedData per slot, three slots by default, however many worktrees there are. The checkout in a slot is cheap: unchanged files are never rewritten, and a changed one is an APFS clone.
+**Disk.** About one DerivedData per slot, plus the shared compilation cache, however many worktrees there are. A slot is made only when a build finds every existing one busy, so builds that never overlap use one; `slots` (3 by default) is the most there will be. The checkout in a slot is cheap: unchanged files are never rewritten, and a changed one is an APFS clone. `pfxrun slots --size` says what they take.
 
 ### Exit codes and output
 
@@ -182,13 +258,29 @@ slot 3  free  never built
       "holder": { "pid": 4242, "worktree": "/Users/me/src/app.worktrees/fix-login", "label": "xcodebuild -project Acme.xcodeproj -scheme App", "since": 1767225600 },
       "last_worktree": "/Users/me/src/app",
       "head": "3f2c1a9e5d7b40c2a1f8e6d9c0b3a2f1e4d5c6b7",
-      "used_at": 1767225000
+      "used_at": 1767225000,
+      "bytes": null
     }
-  ]
+  ],
+  "cache": "/Users/me/Library/Developer/pfxrun/slots/app-1a2b3c4d/CompilationCache.noindex",
+  "cache_bytes": null,
+  "total_bytes": null
 }
 ```
 
-`pfxrun slots remove <n>…` removes the numbered slots, `--all` every slot of the repository. Nothing goes without `--yes`; `--dry-run` says which would. A slot a build holds is left alone and named. `--json` answers `{"dry_run", "removed": [n…], "busy": [n…]}`.
+`cache` is the repository's [shared compilation cache](#pfxrun-build), or `null` while no build has made one.
+
+`--size` measures each slot and the shared cache with one `du`, and adds a total. It is not the default because it takes seconds per slot of a large app. In the JSON it fills `bytes`, `cache_bytes` and `total_bytes`, which stay `null` without it:
+
+```
+$ pfxrun slots --size
+slot 1  14.2 GB  free  last built /Users/me/src/app.worktrees/fix-login at 3f2c1a9e, 2m ago
+slot 2  13.8 GB  free  last built /Users/me/src/app at 9b1e7c20, 4h ago
+shared compilation cache  11.6 GB
+39.6 GB in 2 slots and their shared compilation cache.
+```
+
+`pfxrun slots remove <n>…` removes the numbered slots, `--all` every slot of the repository and their shared compilation cache. Nothing goes without `--yes`; `--dry-run` says which would. A slot a build holds is left alone and named, and then the cache stays too. `--json` answers `{"dry_run", "removed": [n…], "busy": [n…], "cache_removed"}`.
 
 A slot's checkout is a git worktree of the repository, so `git worktree list` shows it while it exists; removing a slot prunes it.
 
@@ -534,8 +626,8 @@ Environment:
 | Variable | Effect |
 |---|---|
 | `PFXRUN_SLOTS` | the slot root, instead of `~/Library/Developer/pfxrun/slots` |
-| `PFXRUN_DERIVED_DATA` | Xcode's DerivedData root for `prepare` and `forget`, instead of Xcode's own setting (`defaults read com.apple.dt.Xcode IDECustomDerivedDataLocation`) or `~/Library/Developer/Xcode/DerivedData` |
-| `PFXRUN_SLOT_DERIVED_DATA` | set by pfxrun for the command it runs in a slot; a `pfxrun build` that sees it runs in place |
+| `PFXRUN_DERIVED_DATA` | Xcode's DerivedData root for `prepare`, `forget` and `pfxrun xcodebuild`, instead of Xcode's own setting (`defaults read com.apple.dt.Xcode IDECustomDerivedDataLocation`) or `~/Library/Developer/Xcode/DerivedData` |
+| `PFXRUN_SLOT_DERIVED_DATA` | set by pfxrun for the command it runs in a slot; a `pfxrun build` or `pfxrun xcodebuild` that sees it runs in place |
 | `NO_COLOR` | no colour in pfxrun's own lines |
 
 ## Layout
@@ -545,7 +637,7 @@ src/
   main.zig          usage text, argument parsing, dispatch
   app.zig           the context every command takes: allocator, io, environment, ui
   commands/         one file per subcommand: build.zig, forget.zig, prepare.zig,
-                    sim.zig, slots.zig
+                    shim.zig, sim.zig, slots.zig, xcodebuild.zig
   slot/             the build slots: acquire, args, env, home, lock, orphans,
                     output, products, state, sync
   sim/              the simulator run: config, defaults, devices, json, names,
