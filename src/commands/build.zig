@@ -92,8 +92,9 @@ pub fn run(base: app_mod.App, opts: Opts) u8 {
     const cwd = Io.Dir.cwd().realPathFileAlloc(app.io, opts.cwd orelse ".", app.gpa) catch
         return refuse(app, code.usage, "usage_error", "The current folder cannot be read.", .{});
 
-    if (opts.products != null and (!args_mod.isXcodebuild(argv) or args_mod.needsNoProject(argv))) {
-        return refuse(app, code.usage, "usage_error", "--products takes the build products of an xcodebuild build; `{s}` leaves none in the slot. Drop --products.", .{std.fs.path.basename(argv[0])});
+    if (opts.products != null and !args_mod.leavesProducts(argv)) {
+        const said = args_mod.label(app.gpa, argv) catch argv[0];
+        return refuse(app, code.usage, "usage_error", "--products takes the build products of an xcodebuild build; `{s}` leaves none in the slot. Drop --products.", .{said});
     }
     if (args_mod.needsNoProject(argv) or app.environ.get("PFXRUN_SLOT_DERIVED_DATA") != null) return inPlace(app, argv, cwd, opts.products);
     if (args_mod.isXcodebuild(argv) and args_mod.hasDerivedDataPath(argv)) {
@@ -595,6 +596,11 @@ test "--products is refused before any slot is taken for a command that is not x
 
     try std.testing.expectEqual(code.usage, b.runWith(b.top, &.{ "swift", "build" }, "DerivedData"));
     try std.testing.expect(contains(b.err.buffered(), "--products takes the build products of an xcodebuild build"));
+
+    if (b.runWith(b.top, &.{ xcodebuild, "-scheme", "App", "archive" }, "DerivedData") != code.usage) {
+        std.debug.print("--products was taken for an archive, which leaves no Build/Products, so the archive that succeeded exits 115: {s}\n", .{b.err.buffered()});
+        return error.TestUnexpectedResult;
+    }
 
     try std.testing.expectEqual(code.usage, b.runWith(b.top, &.{ xcodebuild, "build" }, "out"));
     if (!contains(b.err.buffered(), "git does not ignore")) {

@@ -8,6 +8,18 @@ const no_project = [_][]const u8{
     "-create-xcframework",     "-exportArchive",         "-exportNotarizedApp",
 };
 
+const asking = [_][]const u8{
+    "-showBuildSettings", "-showBuildSettingsForIndex", "-list", "-showdestinations",
+    "-showTestPlans",     "-resolvePackageDependencies",
+};
+
+const building = [_][]const u8{ "build", "build-for-testing", "test", "docbuild" };
+
+const not_building = [_][]const u8{
+    "archive",            "clean",               "install",               "installsrc",
+    "analyze",            "test-without-building", "-exportLocalizations", "-importLocalizations",
+};
+
 const caller_paths = [_][]const u8{
     "-resultBundlePath",  "-resultStreamPath",        "-archivePath",       "-exportPath",
     "-xctestrun",         "-testProductsPath",        "-localizationPath",  "-codesizeProfileOutputDir",
@@ -50,6 +62,74 @@ pub fn withSharedCache(gpa: std.mem.Allocator, words: []const []const u8, cache:
     out[at] = try std.fmt.allocPrint(gpa, "{s}={s}", .{ cache_setting, cache });
     @memcpy(out[at + 1 ..], words[at..]);
     return out;
+}
+
+fn oneOf(word: []const u8, list: []const []const u8) bool {
+    for (list) |item| if (std.mem.eql(u8, word, item)) return true;
+    return false;
+}
+
+fn mentions(argv: []const []const u8, list: []const []const u8) bool {
+    if (!isXcodebuild(argv)) return false;
+    for (argv[1..]) |word| if (oneOf(word, list)) return true;
+    return false;
+}
+
+pub fn onlyAsks(argv: []const []const u8) bool {
+    return mentions(argv, &asking);
+}
+
+pub fn cleans(argv: []const []const u8) bool {
+    return mentions(argv, &.{"clean"});
+}
+
+pub fn takesDerivedDataPath(argv: []const []const u8) bool {
+    return mentions(argv, &.{ "-scheme", "-testProductsPath", "-xctestrun" });
+}
+
+pub fn leavesProducts(argv: []const []const u8) bool {
+    if (!isXcodebuild(argv) or needsNoProject(argv)) return false;
+    var other = false;
+    for (argv[1..]) |word| {
+        if (oneOf(word, &building)) return true;
+        if (oneOf(word, &not_building)) other = true;
+    }
+    return !other;
+}
+
+pub fn workspaceArg(argv: []const []const u8) ?[]const u8 {
+    var project: ?[]const u8 = null;
+    var i: usize = 1;
+    while (i + 1 < argv.len) : (i += 1) {
+        if (std.mem.eql(u8, argv[i], "-workspace")) return argv[i + 1];
+        if (std.mem.eql(u8, argv[i], "-project") and project == null) project = argv[i + 1];
+    }
+    return project;
+}
+
+pub const Stripped = struct {
+    argv: []const []const u8,
+    derived_data: ?[]const u8 = null,
+};
+
+pub fn withoutDerivedDataPath(gpa: std.mem.Allocator, argv: []const []const u8) !Stripped {
+    var out: std.ArrayList([]const u8) = .empty;
+    var derived_data: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        const word = argv[i];
+        if (i > 0 and std.mem.eql(u8, word, "-derivedDataPath") and i + 1 < argv.len and argv[i + 1].len > 0) {
+            i += 1;
+            derived_data = argv[i];
+            continue;
+        }
+        if (i > 0 and std.mem.startsWith(u8, word, "-derivedDataPath=") and word.len > "-derivedDataPath=".len) {
+            derived_data = word["-derivedDataPath=".len..];
+            continue;
+        }
+        try out.append(gpa, word);
+    }
+    return .{ .argv = try out.toOwnedSlice(gpa), .derived_data = derived_data };
 }
 
 pub const Paths = struct {
@@ -226,6 +306,80 @@ test "flags that need no project run without a slot, and a caller's own build da
     try std.testing.expect(!needsNoProject(&.{ "swift", "-version" }));
     try std.testing.expect(hasDerivedDataPath(&.{ "xcodebuild", "-derivedDataPath", "dd", "build" }));
     try std.testing.expect(!hasDerivedDataPath(&.{ "xcodebuild", "build" }));
+}
+
+test "an xcodebuild leaves products when it builds, or names no action, and not when it only archives, cleans or tests what is built" {
+    const leaving = [_][]const []const u8{
+        &.{ "xcodebuild", "-scheme", "App" },
+        &.{ "/usr/bin/xcodebuild", "-scheme", "App", "build" },
+        &.{ "xcodebuild", "-scheme", "App", "test" },
+        &.{ "xcodebuild", "-scheme", "App", "build-for-testing" },
+        &.{ "xcodebuild", "-scheme", "App", "clean", "build" },
+    };
+    for (leaving) |argv| try std.testing.expect(leavesProducts(argv));
+    const none = [_][]const []const u8{
+        &.{ "xcodebuild", "-scheme", "App", "archive", "-archivePath", "out.xcarchive" },
+        &.{ "xcodebuild", "-scheme", "App", "clean" },
+        &.{ "xcodebuild", "-scheme", "App", "test-without-building" },
+        &.{ "xcodebuild", "-exportLocalizations", "-localizationPath", "loc" },
+        &.{ "xcodebuild", "-version" },
+        &.{ "swift", "build" },
+    };
+    for (none) |argv| if (leavesProducts(argv)) {
+        std.debug.print("{s} {s} was taken to leave products, so a run that succeeded would exit 115 when the slot has none\n", .{ argv[0], argv[argv.len - 1] });
+        return error.TestUnexpectedResult;
+    };
+}
+
+test "a call that only asks, and one that cleans, are told apart from a build" {
+    try std.testing.expect(onlyAsks(&.{ "xcodebuild", "-project", "Acme.xcodeproj", "-showBuildSettings", "-json" }));
+    try std.testing.expect(onlyAsks(&.{ "xcodebuild", "-list" }));
+    try std.testing.expect(onlyAsks(&.{ "xcodebuild", "-resolvePackageDependencies" }));
+    if (onlyAsks(&.{ "xcodebuild", "-scheme", "App", "-showBuildTimingSummary", "build" })) {
+        std.debug.print("a build with -showBuildTimingSummary was taken for a question, so it would never run in a slot\n", .{});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(cleans(&.{ "xcodebuild", "-scheme", "App", "clean", "build" }));
+    try std.testing.expect(!cleans(&.{ "xcodebuild", "-scheme", "App", "build" }));
+}
+
+test "xcodebuild takes a -derivedDataPath only beside a scheme or a test bundle to run" {
+    try std.testing.expect(takesDerivedDataPath(&.{ "xcodebuild", "-scheme", "App", "build" }));
+    try std.testing.expect(takesDerivedDataPath(&.{ "xcodebuild", "-xctestrun", "App.xctestrun", "test-without-building" }));
+    try std.testing.expect(takesDerivedDataPath(&.{ "xcodebuild", "-testProductsPath", "App.xctestproducts", "test-without-building" }));
+    if (takesDerivedDataPath(&.{ "xcodebuild", "-target", "App", "build" })) {
+        std.debug.print("a build of targets was taken to accept -derivedDataPath; xcodebuild refuses it, so the build fails in a slot\n", .{});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(!takesDerivedDataPath(&.{ "xcodebuild", "build" }));
+}
+
+test "the workspace named on the command line wins over the project, and a missing value names neither" {
+    try std.testing.expectEqualStrings("Acme.xcworkspace", workspaceArg(&.{ "xcodebuild", "-project", "Acme.xcodeproj", "-workspace", "Acme.xcworkspace" }).?);
+    try std.testing.expectEqualStrings("../Acme.xcodeproj", workspaceArg(&.{ "xcodebuild", "-project", "../Acme.xcodeproj", "build" }).?);
+    try std.testing.expect(workspaceArg(&.{ "xcodebuild", "-scheme", "App", "-project" }) == null);
+}
+
+test "a caller's own build data is taken off the call in either spelling, and the rest keeps its order" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const spaced = try withoutDerivedDataPath(arena, &.{ "xcodebuild", "-scheme", "App", "-derivedDataPath", "out", "build" });
+    try std.testing.expectEqualStrings("out", spaced.derived_data.?);
+    try std.testing.expectEqual(@as(usize, 4), spaced.argv.len);
+    try std.testing.expectEqualStrings("build", spaced.argv[3]);
+    try std.testing.expect(!hasDerivedDataPath(spaced.argv));
+
+    const joined = try withoutDerivedDataPath(arena, &.{ "xcodebuild", "-derivedDataPath=/x/dd", "build" });
+    try std.testing.expectEqualStrings("/x/dd", joined.derived_data.?);
+    try std.testing.expectEqual(@as(usize, 2), joined.argv.len);
+
+    const dangling = try withoutDerivedDataPath(arena, &.{ "xcodebuild", "build", "-derivedDataPath" });
+    if (dangling.derived_data != null or !hasDerivedDataPath(dangling.argv)) {
+        std.debug.print("a -derivedDataPath with no folder after it was dropped, so xcodebuild never reports the mistake\n", .{});
+        return error.TestUnexpectedResult;
+    }
 }
 
 fn expectOneFolder(sole_project: ?[]const u8) !void {

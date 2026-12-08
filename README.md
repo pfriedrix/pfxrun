@@ -98,6 +98,8 @@ pfxrun slots remove --orphans [<path>...] [--dry-run|-y] [--json]
 pfxrun prepare <worktree> [--json]
 pfxrun forget <worktree> [--branch <name>] [--dry-run|-y] [--json]
 pfxrun forget --orphans [<path>|<udid>...] [--dry-run|-y] [--json]
+pfxrun xcodebuild <argument>...
+pfxrun shim install|remove [--dir <dir>] [--json]
 pfxrun --help | --version
 ```
 
@@ -459,6 +461,51 @@ Nothing removed — re-run with --yes to remove it.
 - A simulator is an orphan when it is shut down, carries a recorded `simulator.name` with a branch after it, and no recording repository has that branch any more (or the repository itself is gone). When pfxrun cannot read a recording repository's branches, it takes none of that name's simulators.
 - Naming DerivedData folders by path, or simulators by UDID or device folder, removes only those (`pfxrun forget --orphans A1B2C3D4-0000-1111-2222-333344445555 --yes`); a name the scan did not find as an orphan is refused (`target_not_found`) with the real orphans as choices.
 - `--json` prints `{"dry_run", "derived_data_root", "scanned": {"derived_data", "simulators"}, "simulator_names", "derived_data": […], "simulators": […], "total_bytes", "reclaimed_bytes"}`, with the items shaped as above and biggest first. `scanned` counts the folders and simulators looked at (`simulators` is `null` when simctl could not list them, and `0` with no recorded name); a simulator's `repository` is `null` when several repositories recorded its name.
+
+### `pfxrun xcodebuild` and the shim
+
+`pfxrun build` makes a build warm only for a caller that types it. A tool that runs plain `xcodebuild` (an editor extension, fastlane, a script, an agent) still builds cold in the worktree's own DerivedData. `pfxrun xcodebuild <arguments>` stands in for `xcodebuild <arguments>`: the same arguments, output and exit code, but the build runs in a warm slot wherever it can. It is opt-in: nothing goes through it until you put the shim on a tool's `PATH`, and pfxrun never does that for you.
+
+```
+$ pfxrun shim install
+✓ Wrote the xcodebuild shim to /Users/me/.local/share/pfxrun/shim/xcodebuild
+A tool builds through pfxrun only where this folder comes first on its PATH. In a shell:
+  export PATH="/Users/me/.local/share/pfxrun/shim:$PATH"
+Or set it in one tool's own environment only. pfxrun changes no PATH and no shell file.
+```
+
+- The shim is a two-line script, `exec pfxrun xcodebuild "$@"`, so `pfxrun` has to be on that `PATH` as well. Put the folder first in a shell's `PATH` to send every build through it, or only in one tool's environment: an editor's build settings, a fastlane lane's `ENV`, a CI step.
+- `--dir <dir>` writes it somewhere else. Running install again changes nothing and answers `present`.
+- `pfxrun shim remove` deletes the script only when the file is exactly the one pfxrun writes. Another `xcodebuild` in that folder is never deleted (`target_not_found`), and install never overwrites one (`target_exists`). A missing script is not an error.
+- `--json` prints `{"dir", "path", "outcome"}`, with `outcome` one of `installed`, `present`, `removed` or `absent`.
+- The real xcodebuild is always `/usr/bin/xcodebuild`, never looked up on `PATH`, where the shim would find itself. A tool that runs `xcrun xcodebuild` or the full path skips the shim.
+
+**Where the products go.** A tool looks for what it built where xcodebuild would have put it. So once a build in the slot exits 0, pfxrun clones the slot's `Build/Products` there, with the same APFS clone as `--products`:
+
+- With the caller's own `-derivedDataPath <dir>`, relative to the folder the call runs in, the products go into `<dir>/Build/Products`. pfxrun takes the flag off the call, because the slot keeps its own build data, instead of refusing it as `pfxrun build` does.
+- Without it, they go into the folder Xcode itself keeps for the project: `~/Library/Developer/Xcode/DerivedData/Acme-<hash>/Build/Products`, or the folder a workspace-relative DerivedData setting names, such as `DerivedData/Acme` beside the project. A later `xcodebuild -showBuildSettings` then sends a tool to a `BUILT_PRODUCTS_DIR` that holds the app. The project is the one `-workspace` or `-project` names, or else the one `.xcodeproj` in the folder. `PFXRUN_DERIVED_DATA` overrides Xcode's root here as it does for `prepare` and `forget`.
+- Only `Build/Products` comes back. Logs, default result bundles, the index and intermediates stay in the slot, so a tool that reads the build log from DerivedData finds nothing new there; pass `-resultBundlePath` to keep a test's results where you want them.
+- A failed build clones nothing. An `archive`, `analyze` or `test-without-building` runs in the slot and brings nothing back; the archive lands at `-archivePath` as usual.
+- A products folder inside the worktree has to be ignored by git, as with `--products`. When it is not, the build runs directly.
+
+**What runs directly.** Wherever a slot cannot do what xcodebuild would, pfxrun runs `/usr/bin/xcodebuild` with the original arguments, in the caller's folder and environment:
+
+- calls that only ask, or need no project: `-showBuildSettings`, `-showBuildSettingsForIndex`, `-list`, `-showdestinations`, `-showTestPlans`, `-resolvePackageDependencies`, `-version`, `-showsdks` and the like. They answer about the worktree's own folders, which are the ones the products were cloned into;
+- `clean`, which in a slot would throw away the warm build every worktree shares;
+- a folder outside any git repository;
+- a build without `-scheme` (with `-target`, or with nothing): xcodebuild builds it into the project's own `build` folder and refuses a `-derivedDataPath` for it;
+- a call whose project pfxrun cannot tell: no `-project` or `-workspace`, and not exactly one `.xcodeproj` in the folder (a Swift package, say);
+- anything `pfxrun build` would refuse before the command starts, the cases where it exits 101, 102, 103, 110 or 114: every slot still busy after `slotWait`, a mirror that failed, a products folder git does not ignore.
+
+The last three say why, on one `pfxrun:` line on stderr:
+
+```
+pfxrun: running xcodebuild directly, without a slot: git does not ignore /Users/me/src/app.worktrees/fix-login/DerivedData/Acme: the products would be mirrored into the slot on every build. Add it to .gitignore.
+```
+
+**Exit codes and output.** As with `pfxrun build`, stdout is xcodebuild's own, its paths point at the worktree, and pfxrun's lines go to stderr. The exit code is xcodebuild's, whether it ran in a slot or directly. Two of pfxrun's own codes remain: `115` when the build succeeded but its products could not be cloned (a folder on another volume, where APFS cannot clone), and `103` when `/usr/bin/xcodebuild` could not be started at all.
+
+**Inside a slot.** A command already running in a slot (a build script, a test helper) that calls `xcodebuild` reaches the shim too. It sees `PFXRUN_SLOT_DERIVED_DATA` and builds in place, into that slot's build data, as `pfxrun build` does, instead of waiting for a second slot.
 
 ### JSON and refusals
 
