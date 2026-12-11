@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const exec = @import("../exec.zig");
+const git = @import("../git.zig");
 const state_mod = @import("state.zig");
 
 extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
@@ -14,31 +15,7 @@ pub const Result = struct {
     clash: ?[2][]const u8 = null,
 };
 
-pub const Git = struct {
-    gpa: std.mem.Allocator,
-    io: Io,
-    environ: *const std.process.Environ.Map,
-
-    pub fn run(self: Git, cwd: []const u8, args: []const []const u8) ?[]u8 {
-        var argv: std.ArrayList([]const u8) = .empty;
-        argv.append(self.gpa, "git") catch return null;
-        argv.appendSlice(self.gpa, args) catch return null;
-        const out = exec.runWith(self.gpa, self.io, argv.items, cwd, self.environ) catch return null;
-        if (!out.ok()) return null;
-        return out.stdout;
-    }
-
-    pub fn list(self: Git, cwd: []const u8, args: []const []const u8) ?[][]const u8 {
-        const raw = self.run(cwd, args) orelse return null;
-        var out: std.ArrayList([]const u8) = .empty;
-        var it = std.mem.splitScalar(u8, raw, 0);
-        while (it.next()) |path| {
-            if (path.len == 0) continue;
-            out.append(self.gpa, path) catch return null;
-        }
-        return out.toOwnedSlice(self.gpa) catch null;
-    }
-};
+const Git = git.Git;
 
 pub fn listTree(g: Git, top: []const u8) ?[][]const u8 {
     const tracked = g.list(top, &.{ "ls-files", "-z", "-c" }) orelse return null;

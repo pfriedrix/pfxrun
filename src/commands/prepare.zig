@@ -52,10 +52,10 @@ pub fn run(base: app_mod.App, opts: Opts) !void {
         return refusal.refuse(app, mode, "target_missing", "Name the worktree to prepare: `pfxrun prepare <worktree>`.", .{}, null);
     if (disk.presence(app.io, named) != .present)
         return refusal.refuse(app, mode, "target_not_found", "{s} is not a folder.", .{named}, null);
-    const top = git.toplevel(app.gpa, app.io, named, app.environ) orelse
+    const top = git.of(app, app.environ).toplevel(named) orelse
         return refusal.refuse(app, mode, "not_a_repository", "{s} is not inside a git checkout.", .{named}, null);
 
-    const listed = git.worktrees(app.gpa, app.io, top, app.environ) orelse &.{};
+    const listed = git.of(app, app.environ).worktrees(top) orelse &.{};
     const slots_root = home.root(app.gpa, app.environ) catch "";
     var roots: std.ArrayList([]const u8) = .empty;
     for (listed) |root| {

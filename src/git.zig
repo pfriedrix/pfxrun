@@ -1,67 +1,98 @@
 const std = @import("std");
 const Io = std.Io;
+const app_mod = @import("app.zig");
 const exec = @import("exec.zig");
 
-pub const Error = error{NotAGitRepository} || std.mem.Allocator.Error;
-
-pub fn repoRoot(gpa: std.mem.Allocator, io: Io, cwd: ?[]const u8) Error![]u8 {
-    const top = exec.capture(gpa, io, &.{ "git", "rev-parse", "--show-toplevel" }, cwd) catch
-        return Error.NotAGitRepository;
-
-    const common = exec.capture(gpa, io, &.{
-        "git", "rev-parse", "--path-format=absolute", "--git-common-dir",
-    }, cwd) catch return top;
-    defer gpa.free(common);
-
-    if (!std.mem.eql(u8, std.fs.path.basename(common), ".git")) return top;
-    const main_root = std.fs.path.dirname(common) orelse return top;
-    gpa.free(top);
-    return gpa.dupe(u8, main_root);
-}
+pub const Error = error{NotAGitRepository};
 
 pub const Environ = ?*const std.process.Environ.Map;
 
-fn captured(gpa: std.mem.Allocator, io: Io, argv: []const []const u8, cwd: []const u8, environ: Environ) ?[]const u8 {
-    const out = exec.runWith(gpa, io, argv, cwd, environ) catch return null;
-    if (!out.ok()) return null;
-    return out.trimmed();
+pub const Runner = struct {
+    context: *anyopaque,
+    run: *const fn (context: *anyopaque, gpa: std.mem.Allocator, cwd: ?[]const u8, args: []const []const u8) ?[]u8,
+};
+
+pub fn of(app: app_mod.App, environ: Environ) Git {
+    return .{ .gpa = app.gpa, .io = app.io, .environ = environ, .runner = app.git };
 }
 
-pub fn toplevel(gpa: std.mem.Allocator, io: Io, cwd: []const u8, environ: Environ) ?[]const u8 {
-    return captured(gpa, io, &.{ "git", "rev-parse", "--show-toplevel" }, cwd, environ);
-}
+pub const Git = struct {
+    gpa: std.mem.Allocator,
+    io: Io,
+    environ: Environ = null,
+    runner: ?Runner = null,
 
-pub fn mainOf(gpa: std.mem.Allocator, io: Io, cwd: []const u8, environ: Environ) ?[]const u8 {
-    const top = toplevel(gpa, io, cwd, environ) orelse return null;
-    const common = captured(gpa, io, &.{ "git", "rev-parse", "--path-format=absolute", "--git-common-dir" }, cwd, environ) orelse return top;
-    if (!std.mem.eql(u8, std.fs.path.basename(common), ".git")) return top;
-    return std.fs.path.dirname(common) orelse top;
-}
-
-pub fn worktrees(gpa: std.mem.Allocator, io: Io, cwd: []const u8, environ: Environ) ?[]const []const u8 {
-    const listed = captured(gpa, io, &.{ "git", "worktree", "list", "--porcelain" }, cwd, environ) orelse return null;
-    var out: std.ArrayList([]const u8) = .empty;
-    var lines = std.mem.splitScalar(u8, listed, '\n');
-    while (lines.next()) |line| {
-        if (!std.mem.startsWith(u8, line, "worktree ")) continue;
-        out.append(gpa, line["worktree ".len..]) catch return null;
+    pub fn run(self: Git, cwd: ?[]const u8, args: []const []const u8) ?[]u8 {
+        if (self.runner) |runner| return runner.run(runner.context, self.gpa, cwd, args);
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(self.gpa);
+        argv.append(self.gpa, "git") catch return null;
+        argv.appendSlice(self.gpa, args) catch return null;
+        const out = exec.runWith(self.gpa, self.io, argv.items, cwd, self.environ) catch return null;
+        self.gpa.free(out.stderr);
+        if (!out.ok()) {
+            self.gpa.free(out.stdout);
+            return null;
+        }
+        return out.stdout;
     }
-    return out.items;
-}
 
-pub fn branch(gpa: std.mem.Allocator, io: Io, cwd: []const u8, environ: Environ) ?[]const u8 {
-    return captured(gpa, io, &.{ "git", "symbolic-ref", "--quiet", "--short", "HEAD" }, cwd, environ);
-}
-
-pub fn branches(gpa: std.mem.Allocator, io: Io, cwd: []const u8, environ: Environ) ?[]const []const u8 {
-    const listed = captured(gpa, io, &.{ "git", "for-each-ref", "--format=%(refname:short)", "refs/heads" }, cwd, environ) orelse return null;
-    var out: std.ArrayList([]const u8) = .empty;
-    var lines = std.mem.tokenizeScalar(u8, listed, '\n');
-    while (lines.next()) |line| {
-        const trimmed = std.mem.trim(u8, line, " \t\r");
-        if (trimmed.len > 0) out.append(gpa, trimmed) catch return null;
+    pub fn list(self: Git, cwd: []const u8, args: []const []const u8) ?[][]const u8 {
+        const raw = self.run(cwd, args) orelse return null;
+        var out: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.splitScalar(u8, raw, 0);
+        while (it.next()) |path| {
+            if (path.len == 0) continue;
+            out.append(self.gpa, path) catch return null;
+        }
+        return out.toOwnedSlice(self.gpa) catch null;
     }
-    return out.items;
+
+    fn captured(self: Git, cwd: ?[]const u8, args: []const []const u8) ?[]const u8 {
+        const out = self.run(cwd, args) orelse return null;
+        return std.mem.trim(u8, out, " \t\r\n");
+    }
+
+    pub fn toplevel(self: Git, cwd: ?[]const u8) ?[]const u8 {
+        return self.captured(cwd, &.{ "rev-parse", "--show-toplevel" });
+    }
+
+    pub fn mainOf(self: Git, cwd: ?[]const u8) ?[]const u8 {
+        const top = self.toplevel(cwd) orelse return null;
+        const common = self.captured(cwd, &.{ "rev-parse", "--path-format=absolute", "--git-common-dir" }) orelse return top;
+        if (!std.mem.eql(u8, std.fs.path.basename(common), ".git")) return top;
+        return std.fs.path.dirname(common) orelse top;
+    }
+
+    pub fn worktrees(self: Git, cwd: []const u8) ?[]const []const u8 {
+        const listed = self.captured(cwd, &.{ "worktree", "list", "--porcelain" }) orelse return null;
+        var out: std.ArrayList([]const u8) = .empty;
+        var lines = std.mem.splitScalar(u8, listed, '\n');
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, "worktree ")) continue;
+            out.append(self.gpa, line["worktree ".len..]) catch return null;
+        }
+        return out.items;
+    }
+
+    pub fn branch(self: Git, cwd: []const u8) ?[]const u8 {
+        return self.captured(cwd, &.{ "symbolic-ref", "--quiet", "--short", "HEAD" });
+    }
+
+    pub fn branches(self: Git, cwd: []const u8) ?[]const []const u8 {
+        const listed = self.captured(cwd, &.{ "for-each-ref", "--format=%(refname:short)", "refs/heads" }) orelse return null;
+        var out: std.ArrayList([]const u8) = .empty;
+        var lines = std.mem.tokenizeScalar(u8, listed, '\n');
+        while (lines.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r");
+            if (trimmed.len > 0) out.append(self.gpa, trimmed) catch return null;
+        }
+        return out.items;
+    }
+};
+
+pub fn repoRoot(g: Git, cwd: ?[]const u8) Error![]const u8 {
+    return g.mainOf(cwd) orelse Error.NotAGitRepository;
 }
 
 fn runGit(gpa: std.mem.Allocator, io: Io, cwd: []const u8, args: []const []const u8) !void {
@@ -87,31 +118,28 @@ fn runGit(gpa: std.mem.Allocator, io: Io, cwd: []const u8, args: []const []const
 }
 
 test "repoRoot answers the main worktree from inside a linked worktree" {
-    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
     const io = std.testing.io;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
     const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(base);
 
     const main = try std.fs.path.join(gpa, &.{ base, "app" });
-    defer gpa.free(main);
     const linked = try std.fs.path.join(gpa, &.{ base, "app.worktrees", "x" });
-    defer gpa.free(linked);
 
     try runGit(gpa, io, base, &.{ "init", "-q", "-b", "main", "app" });
     try runGit(gpa, io, main, &.{ "commit", "-q", "--allow-empty", "-m", "init" });
     try runGit(gpa, io, main, &.{ "worktree", "add", "-q", linked, "-b", "feature/x" });
 
-    const from_main = try repoRoot(gpa, io, main);
-    defer gpa.free(from_main);
-    const from_linked = try repoRoot(gpa, io, linked);
-    defer gpa.free(from_linked);
+    const g: Git = .{ .gpa = gpa, .io = io };
+    const from_main = try repoRoot(g, main);
+    const from_linked = try repoRoot(g, linked);
 
     const top = try exec.capture(gpa, io, &.{ "git", "rev-parse", "--show-toplevel" }, linked);
-    defer gpa.free(top);
     if (std.mem.eql(u8, top, from_linked)) {
         std.debug.print("a linked worktree answered as its own repository: each worktree would get its own slots, " ++
             "and none of them would be warm for the next\n", .{});
@@ -135,21 +163,22 @@ test "the worktree list starts with the main checkout, names every linked one, a
     try runGit(arena, io, main, &.{ "commit", "-q", "--allow-empty", "-m", "init" });
     try runGit(arena, io, main, &.{ "worktree", "add", "-q", linked, "-b", "feature/x" });
 
-    const listed = worktrees(arena, io, linked, null).?;
+    const g: Git = .{ .gpa = arena, .io = io };
+    const listed = g.worktrees(linked).?;
     try std.testing.expectEqual(@as(usize, 2), listed.len);
     try std.testing.expectEqualStrings(main, listed[0]);
     try std.testing.expectEqualStrings(linked, listed[1]);
-    try std.testing.expectEqualStrings(main, mainOf(arena, io, linked, null).?);
-    try std.testing.expectEqualStrings(linked, toplevel(arena, io, linked, null).?);
-    try std.testing.expectEqualStrings("feature/x", branch(arena, io, linked, null).?);
-    try std.testing.expectEqual(@as(usize, 2), branches(arena, io, main, null).?.len);
+    try std.testing.expectEqualStrings(main, g.mainOf(linked).?);
+    try std.testing.expectEqualStrings(linked, g.toplevel(linked).?);
+    try std.testing.expectEqualStrings("feature/x", g.branch(linked).?);
+    try std.testing.expectEqual(@as(usize, 2), g.branches(main).?.len);
 
     try runGit(arena, io, linked, &.{ "checkout", "-q", "--detach" });
-    try std.testing.expect(branch(arena, io, linked, null) == null);
+    try std.testing.expect(g.branch(linked) == null);
 
     var environ: std.process.Environ.Map = .init(arena);
     try environ.put("GIT_CEILING_DIRECTORIES", base);
     try environ.put("PATH", "/usr/bin:/bin");
     try Io.Dir.cwd().createDirPath(io, try std.fs.path.join(arena, &.{ base, "loose" }));
-    try std.testing.expect(toplevel(arena, io, try std.fs.path.join(arena, &.{ base, "loose" }), &environ) == null);
+    try std.testing.expect((Git{ .gpa = arena, .io = io, .environ = &environ }).toplevel(try std.fs.path.join(arena, &.{ base, "loose" })) == null);
 }

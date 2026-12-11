@@ -71,7 +71,7 @@ pub fn run(base: app_mod.App, opts: Opts) !void {
         const root = try home.root(app.gpa, app.environ);
         return if (opts.remove) removeOrphans(app, mode, opts, root) else listOrphans(app, opts, root);
     }
-    const main = git.repoRoot(app.gpa, app.io, opts.cwd) catch
+    const main = git.repoRoot(git.of(app, null), opts.cwd) catch
         return refusal.refuse(app, mode, "not_a_repository", "Run `pfxrun slots` inside a repository.", .{}, null);
     const repo = try home.repo(app.gpa, try home.root(app.gpa, app.environ), main);
     if (opts.remove) return remove(app, mode, opts, repo);
@@ -186,7 +186,7 @@ fn remove(app: app_mod.App, mode: refusal.Mode, opts: Opts, repo: home.Repo) !vo
         try removed.append(app.gpa, n);
     }
     if (!opts.dry_run and removed.items.len > 0) {
-        _ = @import("../exec.zig").succeeds(app.gpa, app.io, &.{ "git", "worktree", "prune" }, repo.main);
+        _ = git.of(app, null).run(repo.main, &.{ "worktree", "prune" });
     }
     const cache_removed = opts.all and busy.items.len == 0 and try removeCache(app, repo, opts.dry_run);
 

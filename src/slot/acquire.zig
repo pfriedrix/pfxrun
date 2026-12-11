@@ -4,7 +4,7 @@ const app_mod = @import("../app.zig");
 const home = @import("home.zig");
 const lock = @import("lock.zig");
 const state_mod = @import("state.zig");
-const sync = @import("sync.zig");
+const git_mod = @import("../git.zig");
 
 pub const Rank = struct {
     n: u32,
@@ -42,7 +42,7 @@ pub fn order(gpa: std.mem.Allocator, worktree: []const u8, seen: []const Seen, d
 }
 
 pub const Distance = struct {
-    git: sync.Git,
+    git: git_mod.Git,
     worktree: []const u8,
     head: []const u8,
 
@@ -117,7 +117,7 @@ fn describe(app: app_mod.App, busy: []const Busy, now: i64) void {
     }
 }
 
-pub fn take(app: app_mod.App, g: sync.Git, want: Want) !Outcome {
+pub fn take(app: app_mod.App, g: git_mod.Git, want: Want) !Outcome {
     const started = app_mod.nowSeconds(app.io);
     var told = false;
     var last_note = started;

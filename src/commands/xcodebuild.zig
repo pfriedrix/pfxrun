@@ -62,7 +62,7 @@ pub fn run(base: app_mod.App, opts: Opts) u8 {
 
     const cwd = Io.Dir.cwd().realPathFileAlloc(app.io, opts.cwd orelse ".", app.gpa) catch return direct(app, opts, argv);
     var git_env = env.forGit(app.gpa, app.environ) catch return direct(app, opts, argv);
-    if (git.toplevel(app.gpa, app.io, cwd, &git_env) == null) return direct(app, opts, argv);
+    if (git.of(app, &git_env).toplevel(cwd) == null) return direct(app, opts, argv);
     if (!args_mod.takesDerivedDataPath(argv)) {
         return fallBack(app, opts, argv, "without -scheme, xcodebuild builds targets into the project's own build folder and takes no -derivedDataPath.");
     }

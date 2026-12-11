@@ -3,6 +3,7 @@ const Io = std.Io;
 const app_mod = @import("../app.zig");
 const config = @import("../config.zig");
 const exec = @import("../exec.zig");
+const git = @import("../git.zig");
 const refusal = @import("../refusal.zig");
 const acquire = @import("../slot/acquire.zig");
 const args_mod = @import("../slot/args.zig");
@@ -77,7 +78,7 @@ fn trimmed(text: ?[]u8) ?[]const u8 {
     return if (out.len == 0) null else out;
 }
 
-fn mainCheckout(g: sync.Git, cwd: []const u8, top: []const u8) []const u8 {
+fn mainCheckout(g: git.Git, cwd: []const u8, top: []const u8) []const u8 {
     const common = trimmed(g.run(cwd, &.{ "rev-parse", "--path-format=absolute", "--git-common-dir" })) orelse return top;
     if (!std.mem.eql(u8, std.fs.path.basename(common), ".git")) return top;
     return std.fs.path.dirname(common) orelse top;
@@ -106,7 +107,7 @@ pub fn run(base: app_mod.App, opts: Opts) u8 {
     if (home.isInsideRoot(slots_root, cwd)) return inPlace(app, argv, cwd, opts.products);
 
     var git_env = env.forGit(app.gpa, app.environ) catch return code.tool_missing;
-    const g: sync.Git = .{ .gpa = app.gpa, .io = app.io, .environ = &git_env };
+    const g = git.of(app, &git_env);
     const top = trimmed(g.run(cwd, &.{ "rev-parse", "--show-toplevel" })) orelse
         return refuse(app, code.not_a_repository, "not_a_repository", "{s} is not inside a git repository.", .{cwd});
     const head = trimmed(g.run(top, &.{ "rev-parse", "--verify", "-q", "HEAD^{commit}" })) orelse
@@ -172,7 +173,7 @@ const Call = struct {
     watch: ?acquire.Watch = null,
 };
 
-fn ensureCheckout(app: app_mod.App, g: sync.Git, slot: home.Slot, top: []const u8, head: []const u8) bool {
+fn ensureCheckout(app: app_mod.App, g: git.Git, slot: home.Slot, top: []const u8, head: []const u8) bool {
     const marker = std.fs.path.join(app.gpa, &.{ slot.src, ".git" }) catch return false;
     if (Io.Dir.cwd().statFile(app.io, marker, .{ .follow_symlinks = false })) |_| return true else |_| {}
     Io.Dir.cwd().createDirPath(app.io, slot.dir) catch return false;
@@ -181,7 +182,7 @@ fn ensureCheckout(app: app_mod.App, g: sync.Git, slot: home.Slot, top: []const u
     return true;
 }
 
-fn inSlot(app: app_mod.App, g: sync.Git, cfg: config.Config, slots_root: []const u8, taken: acquire.Taken, call: Call) u8 {
+fn inSlot(app: app_mod.App, g: git.Git, cfg: config.Config, slots_root: []const u8, taken: acquire.Taken, call: Call) u8 {
     const slot = taken.slot;
     const sync_started = Io.Timestamp.now(app.io, .awake);
     if (!ensureCheckout(app, g, slot, call.top, call.head)) {

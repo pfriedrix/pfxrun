@@ -112,12 +112,12 @@ fn forgetWorktree(app: app_mod.App, mode: refusal.Mode, opts: Opts) !void {
     const named = opts.worktree orelse return refusal.refuse(app, mode, "target_missing", "Name the worktree to forget, or pass --orphans.", .{}, null);
     const given = try absolute(app, opts, named);
     const present = disk.presence(app.io, given) == .present;
-    const top: ?[]const u8 = if (present) git.toplevel(app.gpa, app.io, disk.realPath(app.gpa, app.io, given), app.environ) else null;
+    const top: ?[]const u8 = if (present) git.of(app, app.environ).toplevel(disk.realPath(app.gpa, app.io, given)) else null;
     const worktree = top orelse if (present) disk.realPath(app.gpa, app.io, given) else given;
     const main: ?[]const u8 = if (top != null)
-        git.mainOf(app.gpa, app.io, worktree, app.environ)
+        git.of(app, app.environ).mainOf(worktree)
     else
-        git.mainOf(app.gpa, app.io, opts.cwd orelse ".", app.environ);
+        git.of(app, app.environ).mainOf(opts.cwd orelse ".");
 
     if (top != null and main != null and std.mem.eql(u8, top.?, main.?)) return refusal.refuse(
         app,
@@ -127,7 +127,7 @@ fn forgetWorktree(app: app_mod.App, mode: refusal.Mode, opts: Opts) !void {
         .{worktree},
         null,
     );
-    const branch = opts.branch orelse if (top != null) git.branch(app.gpa, app.io, worktree, app.environ) else null;
+    const branch = opts.branch orelse if (top != null) git.of(app, app.environ).branch(worktree) else null;
 
     const dd_root = try derived.root(app.gpa, app.io, app.environ);
     var folders: std.ArrayList(Folder) = .empty;
@@ -175,7 +175,7 @@ fn forgetWorktree(app: app_mod.App, mode: refusal.Mode, opts: Opts) !void {
 
 fn nestedIn(app: app_mod.App, worktree: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    for (git.worktrees(app.gpa, app.io, worktree, app.environ) orelse &.{}) |root| {
+    for (git.of(app, app.environ).worktrees(worktree) orelse &.{}) |root| {
         if (disk.isInside(app.gpa, worktree, root)) try out.append(app.gpa, root);
     }
     return out.items;
@@ -227,7 +227,7 @@ fn simulatorOf(device: devices.Device, owned: names.Owned, repository: ?[]const 
 
 fn branchSimulators(app: app_mod.App, opts: Opts, records: []const record.Record, bases: []const []const u8, main: []const u8, branch: []const u8) !?[]Simulator {
     const token = try names.dashed(app.gpa, branch);
-    for (git.branches(app.gpa, app.io, main, app.environ) orelse &.{}) |other| {
+    for (git.of(app, app.environ).branches(main) orelse &.{}) |other| {
         if (std.mem.eql(u8, other, branch)) continue;
         if (std.mem.eql(u8, try names.dashed(app.gpa, other), token)) {
             app.ui.hint("Branches {s} and {s} name the same simulators, so neither's is touched.", .{ branch, other });
@@ -483,7 +483,7 @@ fn goneBranchSimulators(app: app_mod.App, records: []const record.Record, every:
                 .missing => continue,
                 .unknown => doubt = true,
                 .present => {
-                    const found = git.branches(app.gpa, app.io, r.main, app.environ) orelse &.{};
+                    const found = git.of(app, app.environ).branches(r.main) orelse &.{};
                     if (found.len == 0) doubt = true;
                     for (found) |b| try live.append(app.gpa, try names.dashed(app.gpa, b));
                 },

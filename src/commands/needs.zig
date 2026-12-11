@@ -29,7 +29,7 @@ pub fn run(base: app_mod.App, opts: Opts) !void {
     const mode: refusal.Mode = if (opts.json) .json else .human;
 
     const from = opts.checkout orelse ".";
-    const root = git.toplevel(app.gpa, app.io, from, app.environ) orelse
+    const root = git.of(app, app.environ).toplevel(from) orelse
         return refusal.refuse(app, mode, "not_a_repository", "{s} is not inside a git checkout: run `pfxrun needs` in the worktree, or name it with --checkout.", .{from}, null);
     const file = try needs_mod.path(app.gpa, root);
 
