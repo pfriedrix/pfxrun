@@ -68,6 +68,18 @@ pub const Opts = struct {
     tools: Tools = .{},
     timing: Timing = .{},
     launchd_dir: []const u8 = "/private/var/tmp",
+    runner: ?Runner = null,
+    builder: ?Builder = null,
+};
+
+pub const Runner = struct {
+    context: *anyopaque,
+    run: *const fn (context: *anyopaque, arena: Allocator, tool: Tool, args: []const []const u8, environ: *const std.process.Environ.Map) Allocator.Error!Ran,
+};
+
+pub const Builder = struct {
+    context: *anyopaque,
+    build: *const fn (context: *anyopaque, app: app_mod.App, opts: build_cmd.Opts) u8,
 };
 
 pub const code = struct {
@@ -175,9 +187,9 @@ pub fn cacheDir(arena: Allocator, home: []const u8) Allocator.Error![]const u8 {
     return std.fs.path.join(arena, &.{ home, "Library", "Caches", "pfxrun" });
 }
 
-const Tool = enum { xcrun, gh, sqlite3, tar, git, plutil };
+pub const Tool = enum { xcrun, gh, sqlite3, tar, git, plutil };
 
-const Ran = struct {
+pub const Ran = struct {
     ok: bool,
     out: []const u8,
     err: []const u8,
@@ -803,13 +815,14 @@ const Session = struct {
         var inner = self.app;
         inner.ui = .{ .io = self.io, .out = &log.interface, .err = &said.writer, .divert = true, .failure = &refused.writer };
         var waits: Waits = .{ .report = self.report };
-        const status = build_cmd.run(inner, .{
+        const build_opts: build_cmd.Opts = .{
             .argv = argv.items,
             .cwd = checkout.root,
             .products = build.derived_data,
             .log = &log.interface,
             .watch = waits.watch(),
-        });
+        };
+        const status = if (self.opts.builder) |builder| builder.build(builder.context, inner, build_opts) else build_cmd.run(inner, build_opts);
         log.interface.flush() catch {};
         const lines = said.written();
         self.relay(lines);
@@ -1135,6 +1148,10 @@ const Session = struct {
     }
 
     fn runWith(self: *Session, tool: Tool, args: []const []const u8, environ: *const std.process.Environ.Map) Error!Ran {
+        if (self.opts.runner) |runner| {
+            const result = try runner.run(runner.context, self.arena, tool, args, environ);
+            return .{ .ok = result.ok, .out = result.out, .err = trim(result.err) };
+        }
         const argv = try self.arena.alloc([]const u8, args.len + 1);
         argv[0] = self.toolPath(tool);
         @memcpy(argv[1..], args);
@@ -1157,6 +1174,10 @@ const Session = struct {
     }
 
     fn runAll(self: *Session, tool: Tool, commands: []const []const []const u8) Error!void {
+        if (self.opts.runner) |runner| {
+            for (commands) |args| _ = try runner.run(runner.context, self.arena, tool, args, self.app.environ);
+            return;
+        }
         var at: usize = 0;
         while (at < commands.len) {
             const batch = commands[at..@min(at + parallel_runs, commands.len)];
