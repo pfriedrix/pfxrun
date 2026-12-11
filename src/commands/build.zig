@@ -679,6 +679,92 @@ test "a caller that watches the wait for a slot hears when it begins and ends, a
     }
 }
 
+const ReleaseLater = struct {
+    held: lock.Held,
+    seconds: i64,
+
+    fn go(self: *ReleaseLater) void {
+        std.testing.io.sleep(.fromSeconds(self.seconds), .awake) catch {};
+        self.held.release(std.testing.io);
+    }
+};
+
+test "a build that waited for a slot says how long it waited once it takes one" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Bench = undefined;
+    try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+    try b.config("{\"slots\": 1, \"slotWait\": 30}");
+
+    const repo = try home.repo(arena, b.environ.get("PFXRUN_SLOTS").?, b.top);
+    const slot = try repo.slot(arena, 1);
+    var later: ReleaseLater = .{
+        .held = (try lock.tryTake(arena, std.testing.io, slot.lock, .{ .pid = 4242, .worktree = "/w/other", .label = "xcodebuild -scheme App build", .since = 0 })).?,
+        .seconds = 3,
+    };
+    const thread = try std.Thread.spawn(.{}, ReleaseLater.go, .{&later});
+
+    const status = b.run(b.top, &.{ "/bin/sh", "-c", "true" });
+    thread.join();
+    try std.testing.expectEqual(@as(u8, 0), status);
+    const err = b.err.buffered();
+    const at = std.mem.indexOf(u8, err, "pfxrun: slot 1: taken after waiting ") orelse {
+        std.debug.print("no line says how long the build waited for its slot:\n{s}\n", .{err});
+        return error.TestUnexpectedResult;
+    };
+    const rest = err[at + "pfxrun: slot 1: taken after waiting ".len ..];
+    const end = std.mem.indexOfScalar(u8, rest, 's') orelse return error.TestUnexpectedResult;
+    const waited = try std.fmt.parseInt(i64, rest[0..end], 10);
+    try std.testing.expect(waited >= 2 and waited <= 10);
+}
+
+test "a build that waited for another build on this Mac says how long it waited once it starts" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Bench = undefined;
+    try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+    try b.config("{\"slots\": 1, \"slotJobs\": 1, \"slotWait\": 30}");
+
+    const permit = try home.permit(arena, b.environ.get("PFXRUN_SLOTS").?, 1);
+    var later: ReleaseLater = .{
+        .held = (try lock.tryTake(arena, std.testing.io, permit, .{ .pid = 4242, .worktree = "/w/other", .label = "xcodebuild -scheme App build", .since = 0 })).?,
+        .seconds = 3,
+    };
+    const thread = try std.Thread.spawn(.{}, ReleaseLater.go, .{&later});
+
+    const status = b.run(b.top, &.{ "/bin/sh", "-c", "true" });
+    thread.join();
+    try std.testing.expectEqual(@as(u8, 0), status);
+    const err = b.err.buffered();
+    const at = std.mem.indexOf(u8, err, "pfxrun: started after waiting ") orelse {
+        std.debug.print("no line says how long the build waited for another build:\n{s}\n", .{err});
+        return error.TestUnexpectedResult;
+    };
+    const rest = err[at + "pfxrun: started after waiting ".len ..];
+    const end = std.mem.indexOfScalar(u8, rest, 's') orelse return error.TestUnexpectedResult;
+    const waited = try std.fmt.parseInt(i64, rest[0..end], 10);
+    try std.testing.expect(waited >= 2 and waited <= 10);
+}
+
+test "a build that took a free slot at once prints no waiting line" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Bench = undefined;
+    try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+
+    try std.testing.expectEqual(@as(u8, 0), b.run(b.top, &.{ "/bin/sh", "-c", "true" }));
+    try std.testing.expect(!contains(b.err.buffered(), "waiting"));
+}
+
 fn pathExists(io: Io, path: []const u8) bool {
     _ = Io.Dir.cwd().statFile(io, path, .{}) catch return false;
     return true;

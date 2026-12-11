@@ -331,7 +331,7 @@ pfxrun: slot 1: build products cloned into /Users/me/src/app.worktrees/fix-login
 
 **Builds inside a build.** A `pfxrun build` started by a command already running in a slot (it sees `PFXRUN_SLOT_DERIVED_DATA`), or started from a folder inside the slot root, runs in place, in that slot, instead of taking a second one, and an `xcodebuild` it runs gets that slot's `-derivedDataPath`. So does a plain `xcodebuild` when [the shim](#pfxrun-xcodebuild-and-the-shim) is on `PATH`; without it, an `xcodebuild` a build script runs is not pfxrun's to see. `xcodebuild -version` and the other calls that need no project run directly, without a slot.
 
-**Waiting.** One command per slot, and `slotJobs` commands at once on the machine across every repository. A waiting build prints who holds each slot, then a line a minute, and gives up after `slotWait` seconds. A slot is taken with `flock`: the lock goes with the process that held it, so a crashed build never leaves one stuck.
+**Waiting.** One command per slot, and `slotJobs` commands at once on the machine across every repository. A waiting build prints who holds each slot, then a line a minute, and once it gets its turn, how long it waited (`pfxrun: slot 2: taken after waiting 37s`, or `pfxrun: started after waiting 12s for another build on this Mac`); it gives up after `slotWait` seconds. A slot is taken with `flock`: the lock goes with the process that held it, so a crashed build never leaves one stuck.
 
 **What it does not do.** Files the command writes into the slot's source (an updated `Package.resolved`) are named on stderr, not copied back; the next mirror puts the worktree's version back. Inputs outside the repository (`../Shared`) are not mirrored. The Xcode window does not build in a slot.
 

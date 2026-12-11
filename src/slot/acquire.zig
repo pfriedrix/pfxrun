@@ -137,6 +137,10 @@ pub fn take(app: app_mod.App, g: sync.Git, want: Want) !Outcome {
             const slot = slots.items[rank.n - 1];
             if (try lock.tryTake(app.gpa, app.io, slot.lock, want.holder)) |held| {
                 Watch.end(want.watch, told);
+                if (told and want.watch == null) {
+                    app.ui.info("pfxrun: slot {d}: taken after waiting {d}s", .{ slot.n, app_mod.nowSeconds(app.io) - started });
+                    app.ui.flush();
+                }
                 return .{ .taken = .{ .slot = slot, .held = held, .state = seen.items[rank.n - 1].state } };
             }
         }
@@ -180,6 +184,10 @@ pub fn permit(app: app_mod.App, slots_root: []const u8, jobs: u32, holder: lock.
             const path = try home.permit(app.gpa, slots_root, i);
             if (try lock.tryTake(app.gpa, app.io, path, holder)) |held| {
                 Watch.end(watch, told);
+                if (told and watch == null) {
+                    app.ui.info("pfxrun: started after waiting {d}s for another build on this Mac", .{app_mod.nowSeconds(app.io) - started});
+                    app.ui.flush();
+                }
                 return held;
             }
         }
