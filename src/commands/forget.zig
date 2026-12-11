@@ -512,6 +512,7 @@ fn goneBranchSimulators(app: app_mod.App, records: []const record.Record, every:
 }
 
 const Fake = @import("../fake_git.zig").Fake;
+const FakeTools = @import("../fake_exec.zig").Fake;
 const blob: [4096]u8 = @splat('x');
 
 const Bench = struct {
@@ -520,6 +521,7 @@ const Bench = struct {
     base: []const u8,
     environ: std.process.Environ.Map,
     fake: Fake,
+    tools: FakeTools,
     main: []const u8 = "",
     worktree: []const u8 = "",
     out_buf: [32 * 1024]u8 = undefined,
@@ -528,30 +530,13 @@ const Bench = struct {
     err: Io.Writer = undefined,
 
     fn init(self: *Bench, arena: std.mem.Allocator, io: Io, base: []const u8) !void {
-        self.* = .{ .arena = arena, .io = io, .base = base, .environ = .init(arena), .fake = .init(arena, io) };
+        self.* = .{ .arena = arena, .io = io, .base = base, .environ = .init(arena), .fake = .init(arena, io), .tools = .init(arena, io) };
         try self.environ.put("PATH", "/usr/bin:/bin");
         try self.environ.put("HOME", try self.path("home"));
         try self.environ.put("USER", "me");
         try self.environ.put("PFXRUN_DERIVED_DATA", try self.path("dd"));
         try Io.Dir.cwd().createDirPath(io, try self.path("dd"));
-        try self.write("devices.json", "{\"devices\":{}}");
-        try self.write("xcrun",
-            \\#!/bin/sh
-            \\here=$(dirname "$0")
-            \\echo "$*" >> "$here/xcrun.log"
-            \\case "$2" in
-            \\  list) cat "$here/devices.json" ;;
-            \\  delete)
-            \\    if [ -f "$here/refuse-$3" ]; then
-            \\      echo "An error was encountered processing the command (domain=com.apple.CoreSimulator.SimError, code=405):" >&2
-            \\      echo "Unable to delete a device in the current state: Booted." >&2
-            \\      exit 1
-            \\    fi
-            \\    rm -rf "$here/sims/$3" ;;
-            \\esac
-            \\
-        );
-        try Io.Dir.cwd().setFilePermissions(io, try self.path("xcrun"), .fromMode(0o755), .{});
+        self.tools.sims = try self.path("sims");
     }
 
     fn path(self: *Bench, sub: []const u8) ![]const u8 {
@@ -567,12 +552,11 @@ const Bench = struct {
     fn app(self: *Bench) app_mod.App {
         self.out = .fixed(&self.out_buf);
         self.err = .fixed(&self.err_buf);
-        return .{ .gpa = self.arena, .io = self.io, .environ = &self.environ, .ui = .{ .io = self.io, .out = &self.out, .err = &self.err }, .git = self.fake.runner() };
+        return .{ .gpa = self.arena, .io = self.io, .environ = &self.environ, .ui = .{ .io = self.io, .out = &self.out, .err = &self.err }, .git = self.fake.runner(), .launcher = self.tools.launcher() };
     }
 
     fn opts(self: *Bench, given: Opts) !Opts {
         var with = given;
-        with.tools = .{ .xcrun = try self.path("xcrun") };
         if (with.cwd == null) with.cwd = self.base;
         return with;
     }
@@ -582,7 +566,7 @@ const Bench = struct {
     }
 
     fn calls(self: *Bench) []const u8 {
-        return Io.Dir.cwd().readFileAlloc(self.io, self.path("xcrun.log") catch return "", self.arena, .limited(64 << 10)) catch "";
+        return self.tools.log("xcrun");
     }
 
     fn repo(self: *Bench) !void {
@@ -609,7 +593,7 @@ const Bench = struct {
 
     fn devices(self: *Bench, listed: []const []const u8) !void {
         const joined = try std.mem.join(self.arena, ",", listed);
-        try self.write("devices.json", try std.fmt.allocPrint(self.arena, "{{\"devices\":{{\"com.apple.CoreSimulator.SimRuntime.iOS-26-0\":[{s}]}}}}", .{joined}));
+        self.tools.devices = try std.fmt.allocPrint(self.arena, "{{\"devices\":{{\"com.apple.CoreSimulator.SimRuntime.iOS-26-0\":[{s}]}}}}", .{joined});
     }
 
     fn remember(self: *Bench, main: []const u8, name: []const u8) !void {
@@ -735,7 +719,7 @@ test "--yes shuts a booted simulator down before deleting it, removes each folde
     var b: Bench = undefined;
     try b.init(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
     try setUpWorktree(&b);
-    try b.write("refuse-U-WT2", "");
+    try b.tools.refuse("U-WT2");
 
     try run(b.app(), try b.opts(.{ .worktree = b.worktree, .yes = true, .json = true }));
     const answer = try std.json.parseFromSliceLeaky(Answer, arena, b.out.buffered(), .{});
@@ -779,7 +763,7 @@ test "a worktree whose folder is gone is forgotten by its path and the branch it
     try std.testing.expectEqualStrings("Acme-wt", answer.derived_data[0].name);
     try std.testing.expectEqualStrings("Acme live fix-login|Acme live fix-login second|", try names_of(arena, answer.simulators));
 
-    try Io.Dir.cwd().deleteFile(io, try b.path("xcrun.log"));
+    b.tools.clear();
     try run(b.app(), try b.opts(.{ .worktree = b.worktree, .dry_run = true, .json = true, .cwd = b.main }));
     const unnamed = try std.json.parseFromSliceLeaky(Answer, arena, b.out.buffered(), .{});
     try std.testing.expect(unnamed.branch == null);

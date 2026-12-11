@@ -136,22 +136,23 @@ fn claim(app: app_mod.App, place: packages.Place) void {
 }
 
 const Fake = @import("../fake_git.zig").Fake;
+const Tools = @import("../fake_exec.zig").Fake;
 
 const Bench = struct {
     arena: std.mem.Allocator,
     io: Io,
     dir: []const u8,
     top: []const u8,
-    tool: []const u8 = "",
     environ: std.process.Environ.Map,
     fake: Fake,
+    tools: Tools,
     out_buf: [64 * 1024]u8 = undefined,
     err_buf: [64 * 1024]u8 = undefined,
     out: Io.Writer = undefined,
     err: Io.Writer = undefined,
 
     fn init(self: *Bench, arena: std.mem.Allocator, io: Io, dir: []const u8) !void {
-        self.* = .{ .arena = arena, .io = io, .dir = dir, .top = try std.fs.path.join(arena, &.{ dir, "repo" }), .environ = .init(arena), .fake = .init(arena, io) };
+        self.* = .{ .arena = arena, .io = io, .dir = dir, .top = try std.fs.path.join(arena, &.{ dir, "repo" }), .environ = .init(arena), .fake = .init(arena, io), .tools = .init(arena, io) };
         try self.environ.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin");
         try self.environ.put("HOME", dir);
         try self.environ.put("USER", "me");
@@ -161,27 +162,6 @@ const Bench = struct {
         try self.file("App/x.txt", "x\n");
         try self.fake.repo(self.top);
         _ = try self.fake.commit(self.top);
-
-        const bin = try self.at("bin");
-        try Io.Dir.cwd().createDirPath(io, bin);
-        self.tool = try std.fs.path.join(arena, &.{ bin, "xcodebuild" });
-        try Io.Dir.cwd().writeFile(io, .{ .sub_path = self.tool, .data = try std.fmt.allocPrint(arena,
-            \\#!/bin/sh
-            \\printf 'cwd=%s\n' "$(pwd -P)" >> '{s}'
-            \\printf 'argv=%s\n' "$*" >> '{s}'
-            \\dd=""
-            \\while [ $# -gt 0 ]; do
-            \\  if [ "$1" = "-derivedDataPath" ]; then dd="$2"; shift; fi
-            \\  shift
-            \\done
-            \\if [ -n "$dd" ] && [ -z "$FAKE_NO_PRODUCTS" ]; then
-            \\  mkdir -p "$dd/Build/Products/Debug-iphonesimulator/App.app"
-            \\  printf '%s' "${{FAKE_BUILD:-built}}" > "$dd/Build/Products/Debug-iphonesimulator/App.app/Info.plist"
-            \\fi
-            \\exit "${{FAKE_STATUS:-0}}"
-            \\
-        , .{ try self.at("calls.log"), try self.at("calls.log") }) });
-        try Io.Dir.cwd().setFilePermissions(io, self.tool, .fromMode(0o755), .{});
     }
 
     fn at(self: *Bench, sub: []const u8) ![]const u8 {
@@ -195,7 +175,7 @@ const Bench = struct {
     }
 
     fn run(self: *Bench, cwd: []const u8, args: []const []const u8) u8 {
-        Io.Dir.cwd().deleteFile(self.io, self.at("calls.log") catch unreachable) catch {};
+        self.tools.clear();
         self.out = .fixed(&self.out_buf);
         self.err = .fixed(&self.err_buf);
         const app: app_mod.App = .{
@@ -204,13 +184,18 @@ const Bench = struct {
             .environ = &self.environ,
             .ui = .{ .io = self.io, .out = &self.out, .err = &self.err },
             .git = self.fake.runner(),
+            .launcher = self.tools.launcher(),
         };
-        return @import("xcodebuild.zig").run(app, .{ .args = args, .cwd = cwd, .xcodebuild = self.tool });
+        return @import("xcodebuild.zig").run(app, .{ .args = args, .cwd = cwd });
     }
 
     fn calls(self: *Bench) []const u8 {
-        const path = self.at("calls.log") catch return "";
-        return Io.Dir.cwd().readFileAlloc(self.io, path, self.arena, .limited(1 << 20)) catch "";
+        var out: std.ArrayList(u8) = .empty;
+        for (self.tools.of("xcodebuild")) |call| {
+            const args = std.mem.join(self.arena, " ", call.argv[1..]) catch return "";
+            out.print(self.arena, "cwd={s}\nargv={s}\n", .{ call.cwd orelse ".", args }) catch return "";
+        }
+        return out.items;
     }
 
     fn read(self: *Bench, path: []const u8) ?[]u8 {
@@ -252,7 +237,7 @@ test "outside a git repository xcodebuild runs directly, in the caller's folder,
 
     const plain = try b.at("plain");
     try Io.Dir.cwd().createDirPath(b.io, try std.fs.path.join(arena, &.{ plain, "Acme.xcodeproj" }));
-    try b.environ.put("FAKE_STATUS", "3");
+    b.tools.status = 3;
 
     try std.testing.expectEqual(@as(u8, 3), b.run(plain, &.{ "-scheme", "App", "build" }));
     try std.testing.expect(contains(b.calls(), try std.fmt.allocPrint(arena, "cwd={s}\n", .{plain})));
@@ -322,7 +307,7 @@ test "a build runs in a slot and its products land in the folder Xcode keeps for
         return error.TestUnexpectedResult;
     }
 
-    try b.environ.put("FAKE_BUILD", "two");
+    b.tools.build = "two";
     try std.testing.expectEqual(@as(u8, 0), b.run(b.top, &.{ "-project", "Acme.xcodeproj", "-scheme", "App", "build" }));
     try std.testing.expectEqualStrings("two", productIn(&b, folder) orelse "");
 }
@@ -361,7 +346,7 @@ test "a failed build clones nothing and exits with the build's own code" {
     defer tmp.cleanup();
     var b: Bench = undefined;
     try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
-    try b.environ.put("FAKE_STATUS", "65");
+    b.tools.status = 65;
 
     try std.testing.expectEqual(@as(u8, 65), b.run(b.top, &.{ "-scheme", "App", "build" }));
     try std.testing.expect(contains(b.calls(), try b.slotDerivedData()));
@@ -379,7 +364,7 @@ test "an archive builds in a slot and succeeds without products to bring back" {
     defer tmp.cleanup();
     var b: Bench = undefined;
     try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
-    try b.environ.put("FAKE_NO_PRODUCTS", "1");
+    b.tools.no_products = true;
 
     const status = b.run(b.top, &.{ "-scheme", "App", "archive", "-archivePath", "/Users/me/Archives/App.xcarchive" });
     if (status != 0) {
@@ -397,7 +382,7 @@ test "a call pfxrun would refuse runs xcodebuild directly, with one line saying 
     defer tmp.cleanup();
     var b: Bench = undefined;
     try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
-    try b.environ.put("FAKE_STATUS", "4");
+    b.tools.status = 4;
 
     try std.testing.expectEqual(@as(u8, 4), b.run(b.top, &.{ "-scheme", "App", "-derivedDataPath", "out", "build" }));
     const wanted = try std.fmt.allocPrint(arena, "cwd={s}\nargv=-scheme App -derivedDataPath out build\n", .{b.top});

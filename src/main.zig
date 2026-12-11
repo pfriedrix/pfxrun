@@ -650,6 +650,7 @@ test {
     _ = @import("config.zig");
     _ = @import("disk.zig");
     _ = @import("exec.zig");
+    _ = @import("fake_exec.zig");
     _ = @import("git.zig");
     _ = @import("refusal.zig");
     _ = @import("ui.zig");

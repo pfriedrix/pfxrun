@@ -427,6 +427,7 @@ test "the slot list says which slots are busy, who holds them and what each buil
 }
 
 const Fake = @import("../fake_git.zig").Fake;
+const Tools = @import("../fake_exec.zig").Fake;
 
 const Bench = struct {
     arena: std.mem.Allocator,
@@ -436,6 +437,7 @@ const Bench = struct {
     gone: home.Repo,
     environ: std.process.Environ.Map,
     fake: Fake,
+    tools: Tools,
     out_buf: [16 * 1024]u8 = undefined,
     err_buf: [16 * 1024]u8 = undefined,
     out: Io.Writer = undefined,
@@ -453,6 +455,7 @@ const Bench = struct {
             .gone = try home.repo(arena, root, try std.fs.path.join(arena, &.{ dir, "src", "old-app" })),
             .environ = .init(arena),
             .fake = .init(arena, io),
+            .tools = .init(arena, io),
         };
         try self.environ.put("PATH", "/usr/bin:/bin");
         try self.environ.put("HOME", dir);
@@ -474,6 +477,7 @@ const Bench = struct {
             .environ = &self.environ,
             .ui = .{ .io = self.io, .out = &self.out, .err = &self.err },
             .git = self.fake.runner(),
+            .launcher = self.tools.launcher(),
         };
         return @import("slots.zig").run(app, opts);
     }

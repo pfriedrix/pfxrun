@@ -287,6 +287,7 @@ fn leaveProducts(app: app_mod.App, n: u32, derived_data: []const u8, dir: []cons
 }
 
 const Fake = @import("../fake_git.zig").Fake;
+const Tools = @import("../fake_exec.zig").Fake;
 
 const Bench = struct {
     arena: std.mem.Allocator,
@@ -295,13 +296,14 @@ const Bench = struct {
     top: []const u8,
     environ: std.process.Environ.Map,
     fake: Fake,
+    tools: Tools,
     out_buf: [256 * 1024]u8 = undefined,
     err_buf: [64 * 1024]u8 = undefined,
     out: Io.Writer = undefined,
     err: Io.Writer = undefined,
 
     fn init(self: *Bench, arena: std.mem.Allocator, io: Io, dir: []const u8) !void {
-        self.* = .{ .arena = arena, .io = io, .dir = dir, .top = try std.fs.path.join(arena, &.{ dir, "repo" }), .environ = .init(arena), .fake = .init(arena, io) };
+        self.* = .{ .arena = arena, .io = io, .dir = dir, .top = try std.fs.path.join(arena, &.{ dir, "repo" }), .environ = .init(arena), .fake = .init(arena, io), .tools = .init(arena, io) };
         try self.environ.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin");
         try self.environ.put("HOME", dir);
         try self.environ.put("PFXRUN_SLOTS", try std.fs.path.join(arena, &.{ dir, "slots" }));
@@ -340,6 +342,7 @@ const Bench = struct {
             .environ = &self.environ,
             .ui = .{ .io = self.io, .out = &self.out, .err = &self.err },
             .git = self.fake.runner(),
+            .launcher = self.tools.launcher(),
         };
         return @import("build.zig").run(app, opts);
     }
@@ -355,26 +358,24 @@ const Bench = struct {
         return Io.Dir.cwd().readFileAlloc(self.io, path, self.arena, .limited(1 << 20)) catch null;
     }
 
-    fn fakeXcodebuild(self: *Bench) ![]const u8 {
-        const bin = try std.fs.path.join(self.arena, &.{ self.dir, "bin" });
-        try Io.Dir.cwd().createDirPath(self.io, bin);
-        const path = try std.fs.path.join(self.arena, &.{ bin, "xcodebuild" });
-        try Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data =
-            \\#!/bin/sh
-            \\dd=""
-            \\while [ $# -gt 0 ]; do
-            \\  if [ "$1" = "-derivedDataPath" ]; then dd="$2"; shift; fi
-            \\  shift
-            \\done
-            \\if [ -z "$FAKE_NO_PRODUCTS" ]; then
-            \\  mkdir -p "$dd/Build/Products/Debug-iphonesimulator/App.app"
-            \\  printf '%s' "$FAKE_BUILD" > "$dd/Build/Products/Debug-iphonesimulator/App.app/Info.plist"
-            \\fi
-            \\exit "${FAKE_STATUS:-0}"
-            \\
-        });
-        try Io.Dir.cwd().setFilePermissions(self.io, path, .fromMode(0o755), .{});
-        return path;
+    fn commandEnv(self: *Bench) ![]const u8 {
+        const call = self.tools.last("swift") orelse return error.TestUnexpectedResult;
+        var lines: std.ArrayList([]const u8) = .empty;
+        var it = call.environ.?.iterator();
+        while (it.next()) |entry| {
+            if (std.mem.eql(u8, entry.key_ptr.*, "PWD")) continue;
+            try lines.append(self.arena, try std.fmt.allocPrint(self.arena, "{s}={s}\n", .{ entry.key_ptr.*, entry.value_ptr.* }));
+        }
+        std.mem.sort([]const u8, lines.items, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lt);
+        return std.mem.concat(self.arena, u8, lines.items);
+    }
+
+    fn slot(self: *Bench) !home.Slot {
+        return (try home.repo(self.arena, self.environ.get("PFXRUN_SLOTS").?, self.top)).slot(self.arena, 1);
     }
 };
 
@@ -394,7 +395,10 @@ test "a command runs in the slot's copy of the folder, its exit code passes thro
     var b: Bench = undefined;
     try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
 
-    const status = b.run(try std.fs.path.join(arena, &.{ b.top, "App" }), &.{ "/bin/sh", "-c", "echo \"$PWD/x.txt:1:5: error: boom\"; echo \"$PWD\" >&2; exit 7" });
+    b.tools.out = "{cwd}/x.txt:1:5: error: boom\n";
+    b.tools.err = "{cwd}\n";
+    b.tools.status = 7;
+    const status = b.run(try std.fs.path.join(arena, &.{ b.top, "App" }), &.{ "swift", "build" });
     try std.testing.expectEqual(@as(u8, 7), status);
     const wanted = try std.fmt.allocPrint(arena, "{s}/App/x.txt:1:5: error: boom\n", .{b.top});
     if (!std.mem.eql(u8, b.out.buffered(), wanted)) {
@@ -402,9 +406,11 @@ test "a command runs in the slot's copy of the folder, its exit code passes thro
         return error.TestUnexpectedResult;
     }
     try std.testing.expect(contains(b.err.buffered(), try std.fmt.allocPrint(arena, "{s}/App\n", .{b.top})));
-    try std.testing.expect(contains(b.err.buffered(), "pfxrun: slot 1: sh exited 7"));
+    try std.testing.expect(contains(b.err.buffered(), "pfxrun: slot 1: swift exited 7"));
 
-    const slot = try (try home.repo(arena, b.environ.get("PFXRUN_SLOTS").?, b.top)).slot(arena, 1);
+    const slot = try b.slot();
+    try std.testing.expectEqualStrings("build\n", b.tools.log("swift"));
+    try std.testing.expectEqualStrings(try std.fs.path.join(arena, &.{ slot.src, "App" }), b.tools.last("swift").?.cwd.?);
     const head = try b.fake.head(b.top);
     const checkout = try std.fmt.allocPrint(arena, "-c core.hooksPath=/dev/null worktree add -q -f --detach {s} {s}", .{ slot.src, head });
     if (!b.fake.called(b.top, checkout)) {
@@ -425,16 +431,19 @@ test "a fresh worktree of a commit the slot already holds mirrors nothing" {
 
     const first = try b.worktree("ab-1");
     const second = try b.worktree("ab-2");
-    try std.testing.expectEqual(@as(u8, 0), b.run(first, &.{ "/bin/sh", "-c", "true" }));
-    try std.testing.expectEqual(@as(u8, 0), b.run(second, &.{ "/bin/sh", "-c", "true" }));
+    try std.testing.expectEqual(@as(u8, 0), b.run(first, &.{ "swift", "build" }));
+    try std.testing.expectEqual(@as(u8, 0), b.run(second, &.{ "swift", "build" }));
     if (!contains(b.err.buffered(), "slot 1: synced 0 changed files")) {
         std.debug.print("a fresh worktree rewrote files in the warm slot, so its first build is not incremental: {s}\n", .{b.err.buffered()});
         return error.TestUnexpectedResult;
     }
 
     try Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ second, "App", "x.txt" }), .data = "changed\n" });
-    try std.testing.expectEqual(@as(u8, 0), b.run(second, &.{ "/bin/sh", "-c", "cat App/x.txt" }));
-    try std.testing.expectEqualStrings("changed\n", b.out.buffered());
+    try std.testing.expectEqual(@as(u8, 0), b.run(second, &.{ "swift", "build" }));
+    const slot = try b.slot();
+    try std.testing.expectEqualStrings(slot.src, b.tools.last("swift").?.cwd.?);
+    const seen = try Io.Dir.cwd().readFileAlloc(b.io, try std.fs.path.join(arena, &.{ slot.src, "App", "x.txt" }), arena, .limited(1 << 10));
+    try std.testing.expectEqualStrings("changed\n", seen);
     try std.testing.expect(contains(b.err.buffered(), "slot 1: synced 1 changed files"));
 }
 
@@ -453,15 +462,16 @@ test "the command sees the same environment from two worktrees and two sessions"
     try b.environ.put("TERM_SESSION_ID", "w0");
     try b.environ.put("ZMX_SESSION", "ab-1");
     try b.environ.put("KEEP_ME", "1");
-    try std.testing.expectEqual(@as(u8, 0), b.run(first, &.{ "/bin/sh", "-c", "env | grep -v ^PWD= | sort" }));
-    const a = try arena.dupe(u8, b.out.buffered());
+    try std.testing.expectEqual(@as(u8, 0), b.run(first, &.{ "swift", "build" }));
+    const a = try b.commandEnv();
     try b.environ.put("CLAUDE_CODE_SESSION_ID", "two");
     try b.environ.put("TERM_SESSION_ID", "w1");
     _ = b.environ.swapRemove("ZMX_SESSION");
     try b.environ.put("OLDPWD", "/somewhere");
-    try std.testing.expectEqual(@as(u8, 0), b.run(second, &.{ "/bin/sh", "-c", "env | grep -v ^PWD= | sort" }));
-    if (!std.mem.eql(u8, a, b.out.buffered())) {
-        std.debug.print("the environment differs between sessions, so Xcode re-plans the build in each:\n{s}\n---\n{s}\n", .{ a, b.out.buffered() });
+    try std.testing.expectEqual(@as(u8, 0), b.run(second, &.{ "swift", "build" }));
+    const again = try b.commandEnv();
+    if (!std.mem.eql(u8, a, again)) {
+        std.debug.print("the environment differs between sessions, so Xcode re-plans the build in each:\n{s}\n---\n{s}\n", .{ a, again });
         return error.TestUnexpectedResult;
     }
     try std.testing.expect(contains(a, "KEEP_ME=1"));
@@ -482,7 +492,7 @@ test "with every slot taken and no time to wait, the build refuses with the hold
     const held = (try lock.tryTake(arena, std.testing.io, slot.lock, .{ .pid = 4242, .worktree = "/w/other", .label = "xcodebuild -scheme App build", .since = 0 })).?;
     defer held.release(std.testing.io);
 
-    try std.testing.expectEqual(code.slots_busy, b.run(b.top, &.{ "/bin/sh", "-c", "true" }));
+    try std.testing.expectEqual(code.slots_busy, b.run(b.top, &.{ "swift", "build" }));
     try std.testing.expect(contains(b.err.buffered(), "xcodebuild -scheme App build"));
     try std.testing.expect(contains(b.err.buffered(), "/w/other"));
 }
@@ -507,20 +517,10 @@ test "every slot of a repository compiles into one compilation cache beside the 
     defer tmp.cleanup();
     var b: Bench = undefined;
     try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
-    const bin = try std.fs.path.join(arena, &.{ b.dir, "bin" });
-    try Io.Dir.cwd().createDirPath(b.io, bin);
-    const log = try std.fs.path.join(arena, &.{ b.dir, "args.log" });
-    const xcodebuild = try std.fs.path.join(arena, &.{ bin, "xcodebuild" });
-    try Io.Dir.cwd().writeFile(b.io, .{ .sub_path = xcodebuild, .data = try std.fmt.allocPrint(arena, "#!/bin/sh\necho \"$@\" >> {s}\n", .{log}) });
-    try Io.Dir.cwd().setFilePermissions(b.io, xcodebuild, .fromMode(0o755), .{});
-    const echo = try std.fs.path.join(arena, &.{ bin, "swift" });
-    try Io.Dir.cwd().writeFile(b.io, .{ .sub_path = echo, .data = try std.fmt.allocPrint(arena, "#!/bin/sh\necho \"swift $@\" >> {s}\n", .{log}) });
-    try Io.Dir.cwd().setFilePermissions(b.io, echo, .fromMode(0o755), .{});
-
-    try std.testing.expectEqual(@as(u8, 0), b.run(b.top, &.{ xcodebuild, "-scheme", "App", "build" }));
-    try std.testing.expectEqual(@as(u8, 0), b.run(b.top, &.{ echo, "build" }));
+    try std.testing.expectEqual(@as(u8, 0), b.run(b.top, &.{ "xcodebuild", "-scheme", "App", "build" }));
+    try std.testing.expectEqual(@as(u8, 0), b.run(b.top, &.{ "swift", "build" }));
     const repo = try home.repo(arena, try home.root(arena, &b.environ), b.top);
-    const logged = try Io.Dir.cwd().readFileAlloc(b.io, log, arena, .limited(1 << 16));
+    const logged = try std.mem.concat(arena, u8, &.{ b.tools.log("xcodebuild"), b.tools.log("swift") });
     const want = try std.fmt.allocPrint(arena, "COMPILATION_CACHE_CAS_PATH={s}/CompilationCache.noindex ", .{repo.dir});
     if (!contains(logged, want)) {
         std.debug.print("the slot's xcodebuild compiles into a cache of its own, so a second slot recompiles what the first already cached: {s}\n", .{logged});
@@ -543,10 +543,9 @@ test "with --products, a successful xcodebuild leaves its products in the worktr
     try b.file(".gitignore", "DerivedData/\n");
     try b.file(old_app, "old");
     try b.file("DerivedData/SourcePackages/workspace-state.json", "{}");
-    const xcodebuild = try b.fakeXcodebuild();
-    try b.environ.put("FAKE_BUILD", "one");
+    b.tools.build = "one";
 
-    const status = b.runWith(b.top, &.{ xcodebuild, "-scheme", "App", "build" }, "DerivedData");
+    const status = b.runWith(b.top, &.{ "xcodebuild", "-scheme", "App", "build" }, "DerivedData");
     if (status != 0) {
         std.debug.print("exit {d}: {s}\n", .{ status, b.err.buffered() });
         return error.TestUnexpectedResult;
@@ -559,8 +558,8 @@ test "with --products, a successful xcodebuild leaves its products in the worktr
     try std.testing.expectEqualStrings("{}", b.read("DerivedData/SourcePackages/workspace-state.json") orelse "");
     try std.testing.expect(contains(b.err.buffered(), "pfxrun: slot 1: build products cloned into"));
 
-    try b.environ.put("FAKE_BUILD", "two");
-    try std.testing.expectEqual(@as(u8, 0), b.runWith(b.top, &.{ xcodebuild, "-scheme", "App", "build" }, "DerivedData"));
+    b.tools.build = "two";
+    try std.testing.expectEqual(@as(u8, 0), b.runWith(b.top, &.{ "xcodebuild", "-scheme", "App", "build" }, "DerivedData"));
     try std.testing.expectEqualStrings("two", b.read(new_app) orelse "");
 }
 
@@ -574,10 +573,9 @@ test "a failed xcodebuild leaves the worktree's products as they were and exits 
     try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
     try b.file(".gitignore", "DerivedData/\n");
     try b.file(old_app, "old");
-    const xcodebuild = try b.fakeXcodebuild();
-    try b.environ.put("FAKE_STATUS", "65");
+    b.tools.status = 65;
 
-    try std.testing.expectEqual(@as(u8, 65), b.runWith(b.top, &.{ xcodebuild, "build" }, "DerivedData"));
+    try std.testing.expectEqual(@as(u8, 65), b.runWith(b.top, &.{ "xcodebuild", "build" }, "DerivedData"));
     try std.testing.expectEqualStrings("old", b.read(old_app) orelse "");
     if (b.read(new_app) != null) {
         std.debug.print("a failed build's half-made products reached the worktree, where they read as the build's result\n", .{});
@@ -595,10 +593,9 @@ test "an xcodebuild that succeeds without products exits 115 and leaves the work
     try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
     try b.file(".gitignore", "DerivedData/\n");
     try b.file(old_app, "old");
-    const xcodebuild = try b.fakeXcodebuild();
-    try b.environ.put("FAKE_NO_PRODUCTS", "1");
+    b.tools.no_products = true;
 
-    const status = b.runWith(b.top, &.{ xcodebuild, "build" }, "DerivedData");
+    const status = b.runWith(b.top, &.{ "xcodebuild", "build" }, "DerivedData");
     if (status != code.products_failed) {
         std.debug.print("exit {d}: a build whose products never reached the worktree read as a success, so the caller installs whatever stale app is there\n", .{status});
         return error.TestUnexpectedResult;
@@ -615,17 +612,16 @@ test "--products is refused before any slot is taken for a command that is not x
     defer tmp.cleanup();
     var b: Bench = undefined;
     try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
-    const xcodebuild = try b.fakeXcodebuild();
 
     try std.testing.expectEqual(code.usage, b.runWith(b.top, &.{ "swift", "build" }, "DerivedData"));
     try std.testing.expect(contains(b.err.buffered(), "--products takes the build products of an xcodebuild build"));
 
-    if (b.runWith(b.top, &.{ xcodebuild, "-scheme", "App", "archive" }, "DerivedData") != code.usage) {
+    if (b.runWith(b.top, &.{ "xcodebuild", "-scheme", "App", "archive" }, "DerivedData") != code.usage) {
         std.debug.print("--products was taken for an archive, which leaves no Build/Products, so the archive that succeeded exits 115: {s}\n", .{b.err.buffered()});
         return error.TestUnexpectedResult;
     }
 
-    try std.testing.expectEqual(code.usage, b.runWith(b.top, &.{ xcodebuild, "build" }, "out"));
+    try std.testing.expectEqual(code.usage, b.runWith(b.top, &.{ "xcodebuild", "build" }, "out"));
     if (!contains(b.err.buffered(), "git does not ignore")) {
         std.debug.print("a products folder git tracks was accepted, so every later build mirrors the products into the slot: {s}\n", .{b.err.buffered()});
         return error.TestUnexpectedResult;
@@ -644,7 +640,10 @@ test "with a log, the command's output goes into it with the worktree's paths, a
 
     var log_buf: [4096]u8 = undefined;
     var log: Io.Writer = .fixed(&log_buf);
-    const status = b.runOpts(.{ .argv = &.{ "/bin/sh", "-c", "echo \"$PWD/App/x.txt:1:1: error: out\"; echo err >&2; exit 3" }, .cwd = b.top, .log = &log });
+    b.tools.out = "{cwd}/App/x.txt:1:1: error: out\n";
+    b.tools.err = "err\n";
+    b.tools.status = 3;
+    const status = b.runOpts(.{ .argv = &.{ "swift", "build" }, .cwd = b.top, .log = &log });
     try std.testing.expectEqual(@as(u8, 3), status);
     try std.testing.expect(contains(log.buffered(), try std.fmt.allocPrint(arena, "{s}/App/x.txt:1:1: error: out\n", .{b.top})));
     try std.testing.expect(contains(log.buffered(), "err\n"));
@@ -652,7 +651,7 @@ test "with a log, the command's output goes into it with the worktree's paths, a
         std.debug.print("the command's output reached the caller's own streams, where a caller printing JSON on stdout breaks: {s}\n", .{b.out.buffered()});
         return error.TestUnexpectedResult;
     }
-    try std.testing.expect(contains(b.err.buffered(), "pfxrun: slot 1: sh exited 3"));
+    try std.testing.expect(contains(b.err.buffered(), "pfxrun: slot 1: swift exited 3"));
 }
 
 const Heard = struct {
@@ -728,7 +727,7 @@ test "a caller that watches the wait for a slot hears when it begins and ends, a
     var other: FreeOnPause = .{ .held = (try lock.tryTake(arena, std.testing.io, slot.lock, .{ .pid = 4242, .worktree = "/w/other", .label = "xcodebuild -scheme App build", .since = 0 })).? };
 
     var heard: Heard = .{};
-    try std.testing.expectEqual(@as(u8, 0), b.runOpts(.{ .argv = &.{ "/bin/sh", "-c", "true" }, .cwd = b.top, .watch = heard.watch(), .pause = other.pause() }));
+    try std.testing.expectEqual(@as(u8, 0), b.runOpts(.{ .argv = &.{ "swift", "build" }, .cwd = b.top, .watch = heard.watch(), .pause = other.pause() }));
     try std.testing.expectEqual(@as(usize, 1), other.pauses);
     try std.testing.expectEqual(@as(usize, 1), heard.began);
     try std.testing.expectEqual(@as(usize, 1), heard.ended);
@@ -753,7 +752,7 @@ test "a build that waited for a slot says how long it waited once it takes one" 
     const slot = try repo.slot(arena, 1);
     var other: FreeOnPause = .{ .held = (try lock.tryTake(arena, std.testing.io, slot.lock, .{ .pid = 4242, .worktree = "/w/other", .label = "xcodebuild -scheme App build", .since = 0 })).? };
 
-    try std.testing.expectEqual(@as(u8, 0), b.runOpts(.{ .argv = &.{ "/bin/sh", "-c", "true" }, .cwd = b.top, .pause = other.pause() }));
+    try std.testing.expectEqual(@as(u8, 0), b.runOpts(.{ .argv = &.{ "swift", "build" }, .cwd = b.top, .pause = other.pause() }));
     try std.testing.expectEqual(@as(usize, 1), other.pauses);
     try expectInOrder(b.err.buffered(), &.{ "pfxrun: waiting for a build slot:", "pfxrun: slot 1: taken after waiting " });
     try std.testing.expect(try waitedSeconds(b.err.buffered(), "pfxrun: slot 1: taken after waiting ") >= 0);
@@ -772,7 +771,7 @@ test "a build that waited for another build on this Mac says how long it waited 
     const permit = try home.permit(arena, b.environ.get("PFXRUN_SLOTS").?, 1);
     var other: FreeOnPause = .{ .held = (try lock.tryTake(arena, std.testing.io, permit, .{ .pid = 4242, .worktree = "/w/other", .label = "xcodebuild -scheme App build", .since = 0 })).? };
 
-    try std.testing.expectEqual(@as(u8, 0), b.runOpts(.{ .argv = &.{ "/bin/sh", "-c", "true" }, .cwd = b.top, .pause = other.pause() }));
+    try std.testing.expectEqual(@as(u8, 0), b.runOpts(.{ .argv = &.{ "swift", "build" }, .cwd = b.top, .pause = other.pause() }));
     try std.testing.expectEqual(@as(usize, 1), other.pauses);
     try expectInOrder(b.err.buffered(), &.{ "pfxrun: 1 builds already run on this Mac; waiting for one to finish", "pfxrun: started after waiting " });
     try std.testing.expect(try waitedSeconds(b.err.buffered(), "pfxrun: started after waiting ") >= 0);
@@ -787,7 +786,7 @@ test "a build that took a free slot at once prints no waiting line" {
     var b: Bench = undefined;
     try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
 
-    try std.testing.expectEqual(@as(u8, 0), b.run(b.top, &.{ "/bin/sh", "-c", "true" }));
+    try std.testing.expectEqual(@as(u8, 0), b.run(b.top, &.{ "swift", "build" }));
     try std.testing.expect(!contains(b.err.buffered(), "waiting"));
 }
 

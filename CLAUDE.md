@@ -115,17 +115,27 @@ Conventions inside a test:
 - Never let a test touch real state under `$HOME`. Build a `std.process.Environ.Map` and set
   `HOME` to a temp folder and `PFXRUN_SLOTS` to one inside it, and for `prepare` and `forget`
   `PFXRUN_DERIVED_DATA` too: without it they read Xcode's real DerivedData root.
+- No test launches the command or tool pfxrun runs. `exec.launch` starts every one of them (the
+  command in a slot, a direct `xcodebuild`, `forget`'s `xcrun`, the `du` behind `disk.usage`), and
+  its launcher comes from `App.launcher` (null in the CLI, which spawns the process). Tests pass
+  `Fake` from `src/fake_exec.zig`: it records each launch with its argv, folder and environment
+  (`of`, `last`, `log`), and answers by the tool's name: `xcodebuild` writes
+  `App.app/Info.plist` under its `-derivedDataPath` (`build`, `no_products`), `xcrun simctl`
+  answers `list` from `devices` and `delete` by removing `<sims>/<udid>` or refusing, `du -sk`
+  sums the files under each path, and anything else exits with `status` after writing `out` and
+  `err`, with `{cwd}` replaced by the folder it ran in. Output goes through the sink pfxrun gave
+  the launch, so a slot's paths are still mapped back to the worktree's. The process mechanics
+  (exit codes, signals, the folder, the two streams) are tested once, in `exec.zig`, on `/bin/sh`.
+  An `xcrun` or `du` call it has no model of is logged as an error, which fails the run.
 - A command is tested through its `run` with an `App` whose `ui` writes into fixed buffers
-  (`Bench` in `commands/build.zig` and `commands/slots.zig`); a fake `xcodebuild` is a shell
-  script on disk. `sim` is tested through `Fake` in `commands/sim.zig` without a process:
+  (`Bench` in `commands/build.zig` and `commands/slots.zig`). `sim` is tested through `Fake` in `commands/sim.zig` without a process:
   `Opts.runner` answers every tool call in Zig, logs it as `xcrun simctl …`, `git -C …` and so
   on, and keeps the simulator's state in files in the test's folder; `Opts.builder` stands in
   for `build`, logs `xcodebuild <args>` as sim hands them over and writes the products. Its git
   is a table of fake checkouts, not a repository. macOS charges ~60 ms for the first exec of a
   freshly written script, so a script fake per test made these tests a minute long; only the
   `--app` archive tests still run the real `/usr/bin/tar`. A slot's own mechanics are tested
-  in `commands/build.zig`, not through `sim`. `forget`'s `Bench` runs one script fake `xcrun`
-  that answers from `devices.json` and logs to `xcrun.log`.
+  in `commands/build.zig`, not through `sim`.
 - Failure messages carry what a wrong answer costs, not just the mismatch.
 
 Do not "simplify" `build.zig`'s separate `test_mod`: reusing the executable's module makes
