@@ -70,6 +70,13 @@ pub const Opts = struct {
     launchd_dir: []const u8 = "/private/var/tmp",
     runner: ?Runner = null,
     builder: ?Builder = null,
+    clock: ?Clock = null,
+};
+
+pub const Clock = struct {
+    context: *anyopaque,
+    now: *const fn (context: *anyopaque) i64,
+    pause: *const fn (context: *anyopaque, ms: i64) void,
 };
 
 pub const Runner = struct {
@@ -1210,11 +1217,13 @@ const Session = struct {
     }
 
     fn now(self: *Session) i64 {
+        if (self.opts.clock) |clock| return clock.now(clock.context);
         const stamp = Io.Timestamp.now(self.io, .awake);
         return @intCast(@divTrunc(stamp.nanoseconds, std.time.ns_per_ms));
     }
 
     fn pause(self: *Session) void {
+        if (self.opts.clock) |clock| return clock.pause(clock.context, self.opts.timing.pause_ms);
         self.io.sleep(.fromMilliseconds(self.opts.timing.pause_ms), .awake) catch {};
     }
 };
