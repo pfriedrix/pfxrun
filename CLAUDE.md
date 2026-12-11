@@ -103,13 +103,18 @@ Conventions inside a test:
 - `std.testing.allocator` for the allocator (leak-checked; free everything, or wrap it in an
   `ArenaAllocator` for the test's duration).
 - `std.testing.io` for the `Io` parameter, `std.testing.tmpDir(.{})` for anything on disk.
-- Shelling out to real `git` inside a `tmpDir` is the accepted style, not a smell — see
-  `slot/sync.zig`'s mirror tests.
+- No test runs the real `git`. Every git call in pfxrun goes through `git.Git`, whose runner
+  comes from `App.git` (null in the CLI, which spawns `git`). Tests pass `Fake` from
+  `src/fake_git.zig`: a model of repositories (main checkout, linked worktrees, branches, a
+  HEAD per worktree, commits as snapshots of files) that answers exactly the commands pfxrun
+  issues, logs each as `git -C <folder> <args>` (`called`, `log`), checks a worktree out on
+  disk on `worktree add` and moves a slot's HEAD on `reset --mixed`. It reads only a plain name
+  or `name/` from `.gitignore`. A command it has no model of is logged as an error, which fails
+  the run: extend the model rather than guessing an answer. Tests assert the commands sent and
+  what pfxrun does with the answers, never git's own behaviour.
 - Never let a test touch real state under `$HOME`. Build a `std.process.Environ.Map` and set
   `HOME` to a temp folder and `PFXRUN_SLOTS` to one inside it, and for `prepare` and `forget`
-  `PFXRUN_DERIVED_DATA` too: without it they read Xcode's real DerivedData root. Git helpers
-  that take `environ` run git with that map, so a test passes `PATH` and, for a folder that
-  must not be a checkout, `GIT_CEILING_DIRECTORIES` (the temp folder sits inside this repo).
+  `PFXRUN_DERIVED_DATA` too: without it they read Xcode's real DerivedData root.
 - A command is tested through its `run` with an `App` whose `ui` writes into fixed buffers
   (`Bench` in `commands/build.zig` and `commands/slots.zig`); a fake `xcodebuild` is a shell
   script on disk. `sim` is tested through `Fake` in `commands/sim.zig` without a process:

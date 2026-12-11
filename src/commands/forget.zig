@@ -511,7 +511,7 @@ fn goneBranchSimulators(app: app_mod.App, records: []const record.Record, every:
     return out.items;
 }
 
-const sync = @import("../slot/sync.zig");
+const Fake = @import("../fake_git.zig").Fake;
 const blob: [4096]u8 = @splat('x');
 
 const Bench = struct {
@@ -519,6 +519,7 @@ const Bench = struct {
     io: Io,
     base: []const u8,
     environ: std.process.Environ.Map,
+    fake: Fake,
     main: []const u8 = "",
     worktree: []const u8 = "",
     out_buf: [32 * 1024]u8 = undefined,
@@ -527,12 +528,11 @@ const Bench = struct {
     err: Io.Writer = undefined,
 
     fn init(self: *Bench, arena: std.mem.Allocator, io: Io, base: []const u8) !void {
-        self.* = .{ .arena = arena, .io = io, .base = base, .environ = .init(arena) };
+        self.* = .{ .arena = arena, .io = io, .base = base, .environ = .init(arena), .fake = .init(arena, io) };
         try self.environ.put("PATH", "/usr/bin:/bin");
         try self.environ.put("HOME", try self.path("home"));
         try self.environ.put("USER", "me");
         try self.environ.put("PFXRUN_DERIVED_DATA", try self.path("dd"));
-        try self.environ.put("GIT_CEILING_DIRECTORIES", base);
         try Io.Dir.cwd().createDirPath(io, try self.path("dd"));
         try self.write("devices.json", "{\"devices\":{}}");
         try self.write("xcrun",
@@ -567,7 +567,7 @@ const Bench = struct {
     fn app(self: *Bench) app_mod.App {
         self.out = .fixed(&self.out_buf);
         self.err = .fixed(&self.err_buf);
-        return .{ .gpa = self.arena, .io = self.io, .environ = &self.environ, .ui = .{ .io = self.io, .out = &self.out, .err = &self.err } };
+        return .{ .gpa = self.arena, .io = self.io, .environ = &self.environ, .ui = .{ .io = self.io, .out = &self.out, .err = &self.err }, .git = self.fake.runner() };
     }
 
     fn opts(self: *Bench, given: Opts) !Opts {
@@ -590,11 +590,10 @@ const Bench = struct {
         self.worktree = try self.path("app.worktrees/fix-login");
         try self.write("app/Acme.xcodeproj/project.pbxproj", "// !$*UTF8*$!\n");
         try self.write("app/.gitignore", "DerivedData/\nxcuserdata/\n");
-        try sync.runGitForTest(self.arena, self.io, self.base, &.{ "init", "-q", "-b", "main", "app" });
-        try sync.runGitForTest(self.arena, self.io, self.main, &.{ "add", ".gitignore", "Acme.xcodeproj" });
-        try sync.runGitForTest(self.arena, self.io, self.main, &.{ "commit", "-q", "-m", "init" });
-        try sync.runGitForTest(self.arena, self.io, self.main, &.{ "worktree", "add", "-q", self.worktree, "-b", "fix/login" });
-        try sync.runGitForTest(self.arena, self.io, self.main, &.{ "branch", "fix-login-2" });
+        try self.fake.repo(self.main);
+        _ = try self.fake.commit(self.main);
+        try self.fake.worktree(self.main, self.worktree, .{ .branch = "fix/login" });
+        try self.fake.branch(self.main, "fix-login-2");
     }
 
     fn folder(self: *Bench, name: []const u8, workspace: []const u8) !void {
@@ -684,7 +683,7 @@ test "forget lists a worktree's DerivedData, in Xcode's root and inside it, and 
     try b.init(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
     try setUpWorktree(&b);
     const nested = try b.path("app.worktrees/fix-login/.worktrees/spike");
-    try sync.runGitForTest(arena, io, b.main, &.{ "worktree", "add", "-q", nested, "-b", "spike" });
+    try b.fake.worktree(b.main, nested, .{ .branch = "spike" });
     try b.folder("Acme-spike", try b.ws(nested));
 
     try run(b.app(), try b.opts(.{ .worktree = b.worktree, .dry_run = true, .json = true }));
@@ -771,7 +770,7 @@ test "a worktree whose folder is gone is forgotten by its path and the branch it
     var b: Bench = undefined;
     try b.init(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
     try setUpWorktree(&b);
-    try sync.runGitForTest(arena, io, b.main, &.{ "worktree", "remove", "--force", b.worktree });
+    try b.fake.remove(b.worktree);
 
     try run(b.app(), try b.opts(.{ .worktree = b.worktree, .branch = "fix/login", .dry_run = true, .json = true, .cwd = b.main }));
     const answer = try std.json.parseFromSliceLeaky(Answer, arena, b.out.buffered(), .{});
@@ -811,7 +810,7 @@ test "with no record of the repository's simulators forget touches none, two bra
     }
 
     try b.remember(b.main, "Acme live");
-    try sync.runGitForTest(arena, io, b.main, &.{ "branch", "fix-login" });
+    try b.fake.branch(b.main, "fix-login");
     try run(b.app(), try b.opts(.{ .worktree = b.worktree, .yes = true, .json = true }));
     const shared = try std.json.parseFromSliceLeaky(Answer, arena, b.out.buffered(), .{});
     try std.testing.expectEqual(@as(usize, 0), shared.simulators.?.len);

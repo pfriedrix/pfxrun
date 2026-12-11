@@ -426,6 +426,8 @@ test "the slot list says which slots are busy, who holds them and what each buil
     try std.testing.expectEqualStrings("/w/ab-2", found[1].last_worktree.?);
 }
 
+const Fake = @import("../fake_git.zig").Fake;
+
 const Bench = struct {
     arena: std.mem.Allocator,
     io: Io,
@@ -433,6 +435,7 @@ const Bench = struct {
     alive: home.Repo,
     gone: home.Repo,
     environ: std.process.Environ.Map,
+    fake: Fake,
     out_buf: [16 * 1024]u8 = undefined,
     err_buf: [16 * 1024]u8 = undefined,
     out: Io.Writer = undefined,
@@ -449,6 +452,7 @@ const Bench = struct {
             .alive = try home.repo(arena, root, alive_main),
             .gone = try home.repo(arena, root, try std.fs.path.join(arena, &.{ dir, "src", "old-app" })),
             .environ = .init(arena),
+            .fake = .init(arena, io),
         };
         try self.environ.put("PATH", "/usr/bin:/bin");
         try self.environ.put("HOME", dir);
@@ -469,6 +473,7 @@ const Bench = struct {
             .io = self.io,
             .environ = &self.environ,
             .ui = .{ .io = self.io, .out = &self.out, .err = &self.err },
+            .git = self.fake.runner(),
         };
         return @import("slots.zig").run(app, opts);
     }
@@ -495,7 +500,7 @@ fn exists(io: Io, path: []const u8) bool {
 }
 
 fn withCache(b: *Bench) ![]const u8 {
-    try @import("../slot/sync.zig").runGitForTest(b.arena, b.io, b.alive.main, &.{ "init", "-q", "-b", "main" });
+    try b.fake.repo(b.alive.main);
     const cache = try b.alive.cache(b.arena);
     try Io.Dir.cwd().createDirPath(b.io, cache);
     try Io.Dir.cwd().writeFile(b.io, .{ .sub_path = try std.fs.path.join(b.arena, &.{ cache, "blob" }), .data = &@as([32 * 1024]u8, @splat('c')) });
@@ -563,6 +568,10 @@ test "removing every slot takes their shared compilation cache with them, unless
         try b.run(.{ .remove = true, .all = true, .yes = true, .json = true, .cwd = b.alive.main });
         const kept = try std.json.parseFromSliceLeaky(struct { busy: []const u32, cache_removed: bool }, arena, b.out.buffered(), .{ .ignore_unknown_fields = true });
         try std.testing.expectEqualSlices(u32, &.{2}, kept.busy);
+        if (!b.fake.called(b.alive.main, "worktree prune")) {
+            std.debug.print("slot 1 went without a git worktree prune, so git keeps a record of a checkout that is gone:\n{s}\n", .{try b.fake.log()});
+            return error.TestUnexpectedResult;
+        }
         if (kept.cache_removed or !exists(b.io, cache)) {
             std.debug.print("the cache went while slot 2 was building into it, so that build fails mid-way\n", .{});
             return error.TestUnexpectedResult;
@@ -573,6 +582,7 @@ test "removing every slot takes their shared compilation cache with them, unless
     const would = try std.json.parseFromSliceLeaky(struct { cache_removed: bool }, arena, b.out.buffered(), .{ .ignore_unknown_fields = true });
     try std.testing.expect(would.cache_removed);
     try std.testing.expect(exists(b.io, cache));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try b.fake.log(), "worktree prune"));
 
     try b.run(.{ .remove = true, .all = true, .yes = true, .cwd = b.alive.main });
     if (exists(b.io, cache)) {

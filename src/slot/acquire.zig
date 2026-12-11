@@ -243,3 +243,33 @@ test "a worktree goes back to its own slot, then to the closest tree, and a neve
         return error.TestUnexpectedResult;
     }
 }
+
+test "a slot's distance is the number of files that differ between its commit and the worktree's, and an unknown commit has none" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const top = try std.fs.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(io, ".", arena), "repo" });
+
+    var fake: @import("../fake_git.zig").Fake = .init(arena, io);
+    try fake.repo(top);
+    try tmp.dir.createDirPath(io, "repo/App");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/App/A.swift", .data = "let a = 1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/App/B.swift", .data = "let b = 1\n" });
+    const old = try fake.commit(top);
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/App/A.swift", .data = "let a = 2\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/App/C.swift", .data = "let c = 1\n" });
+    const new = try fake.commit(top);
+
+    const distance: Distance = .{ .git = .{ .gpa = arena, .io = io, .runner = fake.runner() }, .worktree = top, .head = new };
+    const far = distance.of(old);
+    if (far != 2) {
+        std.debug.print("a slot two files away measured {?d}: the worktree takes a slot further from its tree and rebuilds more than it must\n", .{far});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(fake.called(top, try std.fmt.allocPrint(arena, "diff -z --name-only {s} {s}", .{ old, new })));
+    try std.testing.expectEqual(@as(?u64, 0), distance.of(new));
+    try std.testing.expectEqual(@as(?u64, null), distance.of("0123456789abcdef0123456789abcdef01234567"));
+}

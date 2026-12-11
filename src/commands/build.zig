@@ -276,27 +276,29 @@ fn leaveProducts(app: app_mod.App, n: u32, derived_data: []const u8, dir: []cons
     }
 }
 
+const Fake = @import("../fake_git.zig").Fake;
+
 const Bench = struct {
     arena: std.mem.Allocator,
     io: Io,
     dir: []const u8,
     top: []const u8,
     environ: std.process.Environ.Map,
+    fake: Fake,
     out_buf: [256 * 1024]u8 = undefined,
     err_buf: [64 * 1024]u8 = undefined,
     out: Io.Writer = undefined,
     err: Io.Writer = undefined,
 
     fn init(self: *Bench, arena: std.mem.Allocator, io: Io, dir: []const u8) !void {
-        self.* = .{ .arena = arena, .io = io, .dir = dir, .top = try std.fs.path.join(arena, &.{ dir, "repo" }), .environ = .init(arena) };
+        self.* = .{ .arena = arena, .io = io, .dir = dir, .top = try std.fs.path.join(arena, &.{ dir, "repo" }), .environ = .init(arena), .fake = .init(arena, io) };
         try self.environ.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin");
         try self.environ.put("HOME", dir);
         try self.environ.put("PFXRUN_SLOTS", try std.fs.path.join(arena, &.{ dir, "slots" }));
         try Io.Dir.cwd().createDirPath(io, try std.fs.path.join(arena, &.{ self.top, "App" }));
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ self.top, "App", "x.txt" }), .data = "x\n" });
-        try sync.runGitForTest(arena, io, self.top, &.{ "init", "-q", "-b", "main" });
-        try sync.runGitForTest(arena, io, self.top, &.{ "add", "-A" });
-        try sync.runGitForTest(arena, io, self.top, &.{ "commit", "-q", "-m", "first" });
+        try self.fake.repo(self.top);
+        _ = try self.fake.commit(self.top);
     }
 
     fn config(self: *Bench, body: []const u8) !void {
@@ -307,7 +309,7 @@ const Bench = struct {
 
     fn worktree(self: *Bench, name: []const u8) ![]const u8 {
         const path = try std.fs.path.join(self.arena, &.{ self.dir, name });
-        try sync.runGitForTest(self.arena, self.io, self.top, &.{ "worktree", "add", "-q", "--detach", path, "HEAD" });
+        try self.fake.worktree(self.top, path, .detach);
         return path;
     }
 
@@ -327,6 +329,7 @@ const Bench = struct {
             .io = self.io,
             .environ = &self.environ,
             .ui = .{ .io = self.io, .out = &self.out, .err = &self.err },
+            .git = self.fake.runner(),
         };
         return @import("build.zig").run(app, opts);
     }
@@ -390,6 +393,15 @@ test "a command runs in the slot's copy of the folder, its exit code passes thro
     }
     try std.testing.expect(contains(b.err.buffered(), try std.fmt.allocPrint(arena, "{s}/App\n", .{b.top})));
     try std.testing.expect(contains(b.err.buffered(), "pfxrun: slot 1: sh exited 7"));
+
+    const slot = try (try home.repo(arena, b.environ.get("PFXRUN_SLOTS").?, b.top)).slot(arena, 1);
+    const head = try b.fake.head(b.top);
+    const checkout = try std.fmt.allocPrint(arena, "-c core.hooksPath=/dev/null worktree add -q -f --detach {s} {s}", .{ slot.src, head });
+    if (!b.fake.called(b.top, checkout)) {
+        std.debug.print("the slot's checkout was not made as a detached worktree of the commit with hooks off, so a repository's hooks run on every new slot:\n{s}\n", .{try b.fake.log()});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(b.fake.called(slot.src, try std.fmt.allocPrint(arena, "reset -q --mixed {s}", .{head})));
 }
 
 test "a fresh worktree of a commit the slot already holds mirrors nothing" {

@@ -5,7 +5,6 @@ const disk = @import("../disk.zig");
 const git = @import("../git.zig");
 const refusal = @import("../refusal.zig");
 const home = @import("../slot/home.zig");
-const sync = @import("../slot/sync.zig");
 const derived = @import("../xcode/derived.zig");
 const packages = @import("../xcode/packages.zig");
 const settings = @import("../xcode/settings.zig");
@@ -157,18 +156,21 @@ fn say(app: app_mod.App, result: Result) void {
     }
 }
 
+const Fake = @import("../fake_git.zig").Fake;
+
 const Bench = struct {
     arena: std.mem.Allocator,
     io: Io,
     base: []const u8,
     environ: std.process.Environ.Map,
+    fake: Fake,
     out_buf: [16 * 1024]u8 = undefined,
     err_buf: [16 * 1024]u8 = undefined,
     out: Io.Writer = undefined,
     err: Io.Writer = undefined,
 
     fn init(self: *Bench, arena: std.mem.Allocator, io: Io, base: []const u8) !void {
-        self.* = .{ .arena = arena, .io = io, .base = base, .environ = .init(arena) };
+        self.* = .{ .arena = arena, .io = io, .base = base, .environ = .init(arena), .fake = .init(arena, io) };
         try self.environ.put("PATH", "/usr/bin:/bin");
         try self.environ.put("HOME", try self.path("home"));
         try self.environ.put("USER", "me");
@@ -184,7 +186,7 @@ const Bench = struct {
     fn app(self: *Bench) app_mod.App {
         self.out = .fixed(&self.out_buf);
         self.err = .fixed(&self.err_buf);
-        return .{ .gpa = self.arena, .io = self.io, .environ = &self.environ, .ui = .{ .io = self.io, .out = &self.out, .err = &self.err } };
+        return .{ .gpa = self.arena, .io = self.io, .environ = &self.environ, .ui = .{ .io = self.io, .out = &self.out, .err = &self.err }, .git = self.fake.runner() };
     }
 
     fn said(self: *Bench) ![]const u8 {
@@ -413,17 +415,15 @@ test "prepare reads the repository from git: the main checkout is the donor, and
     defer tmp.cleanup();
     var b: Bench = undefined;
     try b.init(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
-    try b.environ.put("GIT_CEILING_DIRECTORIES", b.base);
 
     const main_root = try b.path("app");
     const wt_root = try b.path("app.worktrees/fix-login");
     try tmp.dir.createDirPath(io, "app/Acme.xcodeproj");
     try tmp.dir.writeFile(io, .{ .sub_path = "app/Acme.xcodeproj/project.pbxproj", .data = "// !$*UTF8*$!\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "app/.gitignore", .data = "DerivedData/\nxcuserdata/\n" });
-    try sync.runGitForTest(arena, io, b.base, &.{ "init", "-q", "-b", "main", "app" });
-    try sync.runGitForTest(arena, io, main_root, &.{ "add", ".gitignore", "Acme.xcodeproj" });
-    try sync.runGitForTest(arena, io, main_root, &.{ "commit", "-q", "-m", "init" });
-    try sync.runGitForTest(arena, io, main_root, &.{ "worktree", "add", "-q", wt_root, "-b", "fix/login" });
+    try b.fake.repo(main_root);
+    _ = try b.fake.commit(main_root);
+    try b.fake.worktree(main_root, wt_root, .{ .branch = "fix/login" });
 
     const main_ws = try std.fs.path.join(arena, &.{ main_root, "Acme.xcodeproj" });
     const donor = try std.fs.path.join(arena, &.{ b.base, "dd", try packages.folderName(arena, main_ws) });

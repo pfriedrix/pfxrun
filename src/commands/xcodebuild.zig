@@ -10,7 +10,6 @@ const args_mod = @import("../slot/args.zig");
 const env = @import("../slot/env.zig");
 const home = @import("../slot/home.zig");
 const lock = @import("../slot/lock.zig");
-const sync = @import("../slot/sync.zig");
 const derived = @import("../xcode/derived.zig");
 const packages = @import("../xcode/packages.zig");
 const plist = @import("../xcode/plist.zig");
@@ -135,6 +134,8 @@ fn claim(app: app_mod.App, place: packages.Place) void {
     Io.Dir.cwd().writeFile(app.io, .{ .sub_path = file, .data = body }) catch {};
 }
 
+const Fake = @import("../fake_git.zig").Fake;
+
 const Bench = struct {
     arena: std.mem.Allocator,
     io: Io,
@@ -142,24 +143,23 @@ const Bench = struct {
     top: []const u8,
     tool: []const u8 = "",
     environ: std.process.Environ.Map,
+    fake: Fake,
     out_buf: [64 * 1024]u8 = undefined,
     err_buf: [64 * 1024]u8 = undefined,
     out: Io.Writer = undefined,
     err: Io.Writer = undefined,
 
     fn init(self: *Bench, arena: std.mem.Allocator, io: Io, dir: []const u8) !void {
-        self.* = .{ .arena = arena, .io = io, .dir = dir, .top = try std.fs.path.join(arena, &.{ dir, "repo" }), .environ = .init(arena) };
+        self.* = .{ .arena = arena, .io = io, .dir = dir, .top = try std.fs.path.join(arena, &.{ dir, "repo" }), .environ = .init(arena), .fake = .init(arena, io) };
         try self.environ.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin");
         try self.environ.put("HOME", dir);
         try self.environ.put("USER", "me");
         try self.environ.put("PFXRUN_SLOTS", try self.at("slots"));
         try self.environ.put("PFXRUN_DERIVED_DATA", try self.at("dd"));
-        try self.environ.put("GIT_CEILING_DIRECTORIES", dir);
         try self.file("Acme.xcodeproj/project.pbxproj", "// Acme\n");
         try self.file("App/x.txt", "x\n");
-        try sync.runGitForTest(arena, io, self.top, &.{ "init", "-q", "-b", "main" });
-        try sync.runGitForTest(arena, io, self.top, &.{ "add", "-A" });
-        try sync.runGitForTest(arena, io, self.top, &.{ "commit", "-q", "-m", "first" });
+        try self.fake.repo(self.top);
+        _ = try self.fake.commit(self.top);
 
         const bin = try self.at("bin");
         try Io.Dir.cwd().createDirPath(io, bin);
@@ -202,6 +202,7 @@ const Bench = struct {
             .io = self.io,
             .environ = &self.environ,
             .ui = .{ .io = self.io, .out = &self.out, .err = &self.err },
+            .git = self.fake.runner(),
         };
         return @import("xcodebuild.zig").run(app, .{ .args = args, .cwd = cwd, .xcodebuild = self.tool });
     }
