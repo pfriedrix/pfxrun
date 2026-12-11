@@ -48,7 +48,12 @@ const Sink = struct {
     err: *Io.Writer,
     mapper: *output.Mapper,
 
-    pub fn emit(self: *Sink, index: usize, bytes: []const u8) void {
+    fn erased(self: *Sink) exec.Sink {
+        return .{ .context = self, .write = emit };
+    }
+
+    fn emit(context: *anyopaque, index: usize, bytes: []const u8) void {
+        const self: *Sink = @ptrCast(@alignCast(context));
         const w = if (index == 0) self.out else self.err;
         var rest = bytes;
         while (rest.len > 0) {
@@ -69,8 +74,9 @@ fn direct(app: app_mod.App, argv: []const []const u8, cwd: []const u8) u8 {
         }
     }
     app.ui.flush();
-    return exec.inheritWith(app.io, words.items, cwd, app.environ) catch
-        refuse(app, code.tool_missing, "tool_missing", "Could not start `{s}`.", .{argv[0]});
+    const out = exec.launch(app.launcher, app.gpa, app.io, .{ .argv = words.items, .cwd = cwd, .environ = app.environ, .stdio = .inherit }) catch
+        return refuse(app, code.tool_missing, "tool_missing", "Could not start `{s}`.", .{argv[0]});
+    return out.code;
 }
 
 fn trimmed(text: ?[]u8) ?[]const u8 {
@@ -237,10 +243,11 @@ fn inSlot(app: app_mod.App, g: git.Git, cfg: config.Config, slots_root: []const 
     var sink: Sink = .{ .out = call.log orelse app.ui.out, .err = call.log orelse app.ui.err, .mapper = &mapper };
     app.ui.flush();
     const started = Io.Timestamp.now(app.io, .awake);
-    const status = exec.stream(app.gpa, app.io, mapped, slot_cwd, &child_env, &sink) catch {
+    const ran = exec.launch(app.launcher, app.gpa, app.io, .{ .argv = mapped, .cwd = slot_cwd, .environ = &child_env, .stdio = .{ .stream = sink.erased() } }) catch {
         held.release(app.io);
         return refuse(app, code.tool_missing, "tool_missing", "Could not start `{s}`.", .{call.argv[0]});
     };
+    const status = ran.code;
     held.release(app.io);
     const took = elapsedMs(app.io, started);
 

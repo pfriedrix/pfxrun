@@ -2,7 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const exec = @import("exec.zig");
 
-pub fn usage(gpa: std.mem.Allocator, io: Io, paths: []const []const u8) ![]u64 {
+pub fn usage(gpa: std.mem.Allocator, io: Io, launcher: ?exec.Launcher, paths: []const []const u8) ![]u64 {
     const sizes = try gpa.alloc(u64, paths.len);
     @memset(sizes, 0);
     if (paths.len == 0) return sizes;
@@ -11,7 +11,7 @@ pub fn usage(gpa: std.mem.Allocator, io: Io, paths: []const []const u8) ![]u64 {
     try argv.appendSlice(gpa, &.{ "du", "-sk" });
     for (paths) |path| try argv.append(gpa, path);
 
-    const out = exec.run(gpa, io, argv.items, null) catch return sizes;
+    const out = exec.launch(launcher, gpa, io, .{ .argv = argv.items }) catch return sizes;
     defer out.deinit(gpa);
 
     var lines = std.mem.splitScalar(u8, out.stdout, '\n');

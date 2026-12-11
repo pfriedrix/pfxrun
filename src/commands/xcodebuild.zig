@@ -120,10 +120,11 @@ fn fallBack(app: app_mod.App, opts: Opts, argv: []const []const u8, reason: []co
 
 fn direct(app: app_mod.App, opts: Opts, argv: []const []const u8) u8 {
     app.ui.flush();
-    return exec.foreground(app.io, argv, opts.cwd, app.environ) catch {
+    const out = exec.launch(app.launcher, app.gpa, app.io, .{ .argv = argv, .cwd = opts.cwd, .environ = app.environ, .stdio = .forward }) catch {
         refusal.refuse(app, .human, "tool_missing", "Could not start {s}.", .{argv[0]}, null) catch {};
         return build.code.tool_missing;
     };
+    return out.code;
 }
 
 fn claim(app: app_mod.App, place: packages.Place) void {

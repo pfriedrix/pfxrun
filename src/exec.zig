@@ -119,7 +119,7 @@ pub fn foreground(
     io: Io,
     argv: []const []const u8,
     cwd: ?[]const u8,
-    environ: *const std.process.Environ.Map,
+    environ: ?*const std.process.Environ.Map,
 ) Error!u8 {
     var child = std.process.spawn(io, .{
         .argv = argv,
@@ -139,17 +139,26 @@ pub fn foreground(
     return statusOf(term);
 }
 
+pub const Sink = struct {
+    context: *anyopaque,
+    write: *const fn (context: *anyopaque, index: usize, bytes: []const u8) void,
+
+    pub fn emit(self: Sink, index: usize, bytes: []const u8) void {
+        self.write(self.context, index, bytes);
+    }
+};
+
 pub fn stream(
     gpa: std.mem.Allocator,
     io: Io,
     argv: []const []const u8,
-    cwd: []const u8,
-    environ: *const std.process.Environ.Map,
-    sink: anytype,
+    cwd: ?[]const u8,
+    environ: ?*const std.process.Environ.Map,
+    sink: Sink,
 ) Error!u8 {
     var child = std.process.spawn(io, .{
         .argv = argv,
-        .cwd = .{ .path = cwd },
+        .cwd = cwdOption(cwd),
         .environ_map = environ,
         .stdin = .inherit,
         .stdout = .pipe,
@@ -185,6 +194,39 @@ pub fn stream(
     return statusOf(term);
 }
 
+pub const Stdio = union(enum) {
+    capture,
+    inherit,
+    forward,
+    stream: Sink,
+};
+
+pub const Launch = struct {
+    argv: []const []const u8,
+    cwd: ?[]const u8 = null,
+    environ: ?*const std.process.Environ.Map = null,
+    stdio: Stdio = .capture,
+};
+
+pub const Launcher = struct {
+    context: *anyopaque,
+    run: *const fn (context: *anyopaque, gpa: std.mem.Allocator, launch: Launch) Error!Output,
+};
+
+pub fn launch(launcher: ?Launcher, gpa: std.mem.Allocator, io: Io, l: Launch) Error!Output {
+    if (launcher) |it| return it.run(it.context, gpa, l);
+    return switch (l.stdio) {
+        .capture => runWith(gpa, io, l.argv, l.cwd, l.environ),
+        .inherit => status(try inheritWith(io, l.argv, l.cwd, l.environ)),
+        .forward => status(try foreground(io, l.argv, l.cwd, l.environ)),
+        .stream => |sink| status(try stream(gpa, io, l.argv, l.cwd, l.environ, sink)),
+    };
+}
+
+fn status(code: u8) Output {
+    return .{ .stdout = &.{}, .stderr = &.{}, .code = code };
+}
+
 pub fn message(out: Output) []const u8 {
     const err = std.mem.trim(u8, out.stderr, " \t\r\n");
     if (err.len > 0) return err;
@@ -202,4 +244,55 @@ test "a command run in the foreground hands back its own exit code, and a signal
         return error.TestUnexpectedResult;
     }
     try std.testing.expectError(Error.SpawnFailed, foreground(std.testing.io, &.{"/nonexistent/xcodebuild"}, null, &environ));
+}
+
+const Collected = struct {
+    out: std.ArrayList(u8) = .empty,
+    err: std.ArrayList(u8) = .empty,
+
+    fn sink(self: *Collected) Sink {
+        return .{ .context = self, .write = collect };
+    }
+
+    fn collect(context: *anyopaque, index: usize, bytes: []const u8) void {
+        const self: *Collected = @ptrCast(@alignCast(context));
+        const into = if (index == 0) &self.out else &self.err;
+        into.appendSlice(std.testing.allocator, bytes) catch {};
+    }
+};
+
+test "with no launcher a command runs as a process in the given folder, its stdout and stderr reach the sink apart and its exit code comes back" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gpa = std.testing.allocator;
+    const folder = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(folder);
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    try environ.put("PATH", "/usr/bin:/bin");
+    try environ.put("GREETING", "hello");
+
+    var got: Collected = .{};
+    defer got.out.deinit(gpa);
+    defer got.err.deinit(gpa);
+    const streamed = try launch(null, gpa, std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "pwd -P; echo \"$GREETING\"; echo oops >&2; exit 5" },
+        .cwd = folder,
+        .environ = &environ,
+        .stdio = .{ .stream = got.sink() },
+    });
+    try std.testing.expectEqual(@as(u8, 5), streamed.code);
+    const wanted = try std.fmt.allocPrint(gpa, "{s}\nhello\n", .{folder});
+    defer gpa.free(wanted);
+    if (!std.mem.eql(u8, got.out.items, wanted) or !std.mem.eql(u8, got.err.items, "oops\n")) {
+        std.debug.print("a slot's command printed {s} and {s}: a build's lines are lost, or land on the wrong stream\n", .{ got.out.items, got.err.items });
+        return error.TestUnexpectedResult;
+    }
+
+    const captured = try launch(null, gpa, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", "pwd -P; exit 3" }, .cwd = folder });
+    defer captured.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 3), captured.code);
+    try std.testing.expectEqualStrings(folder, captured.trimmed());
+    try std.testing.expectEqual(@as(u8, 4), (try launch(null, gpa, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", "exit 4" }, .stdio = .inherit })).code);
+    try std.testing.expectError(Error.SpawnFailed, launch(null, gpa, std.testing.io, .{ .argv = &.{"/nonexistent/xcrun"} }));
 }

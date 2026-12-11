@@ -203,7 +203,7 @@ fn contains(list: []const []const u8, wanted: []const u8) bool {
 }
 
 fn listDevices(app: app_mod.App, opts: Opts) ?[]const devices.Device {
-    const out = exec.runWith(app.gpa, app.io, &.{ opts.tools.xcrun, "simctl", "list", "devices", "-j" }, null, app.environ) catch return null;
+    const out = exec.launch(app.launcher, app.gpa, app.io, .{ .argv = &.{ opts.tools.xcrun, "simctl", "list", "devices", "-j" }, .environ = app.environ }) catch return null;
     if (!out.ok()) return null;
     return devices.parseDevices(app.gpa, out.stdout) catch null;
 }
@@ -249,7 +249,7 @@ fn measure(app: app_mod.App, folders: []Folder, sims: ?[]Simulator) !void {
     var paths: std.ArrayList([]const u8) = .empty;
     for (folders) |f| try paths.append(app.gpa, f.path);
     if (sims) |list| for (list) |s| if (s.path) |p| try paths.append(app.gpa, p);
-    const sizes = try disk.usage(app.gpa, app.io, paths.items);
+    const sizes = try disk.usage(app.gpa, app.io, app.launcher, paths.items);
     var at: usize = 0;
     for (folders) |*f| {
         f.bytes = sizes[at];
@@ -304,11 +304,11 @@ fn removeFolder(app: app_mod.App, worktree: ?[]const u8, dd_root: []const u8, f:
 
 fn removeSimulator(app: app_mod.App, opts: Opts, s: Simulator) ?[]const u8 {
     if (!std.mem.eql(u8, s.state, "Shutdown")) {
-        if (exec.runWith(app.gpa, app.io, &.{ opts.tools.xcrun, "simctl", "shutdown", s.udid }, null, app.environ)) |out| {
+        if (exec.launch(app.launcher, app.gpa, app.io, .{ .argv = &.{ opts.tools.xcrun, "simctl", "shutdown", s.udid }, .environ = app.environ })) |out| {
             _ = out;
         } else |_| return "xcrun could not be started";
     }
-    const out = exec.runWith(app.gpa, app.io, &.{ opts.tools.xcrun, "simctl", "delete", s.udid }, null, app.environ) catch return "xcrun could not be started";
+    const out = exec.launch(app.launcher, app.gpa, app.io, .{ .argv = &.{ opts.tools.xcrun, "simctl", "delete", s.udid }, .environ = app.environ }) catch return "xcrun could not be started";
     if (out.ok()) return null;
     var lines = std.mem.splitBackwardsScalar(u8, exec.message(out), '\n');
     while (lines.next()) |line| {

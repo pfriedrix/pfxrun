@@ -85,7 +85,7 @@ pub fn run(base: app_mod.App, opts: Opts) !void {
         var paths: std.ArrayList([]const u8) = .empty;
         for (found) |row| try paths.append(app.gpa, row.path);
         if (cache) |c| try paths.append(app.gpa, c);
-        const sizes = try disk.usage(app.gpa, app.io, paths.items);
+        const sizes = try disk.usage(app.gpa, app.io, app.launcher, paths.items);
         var sum: u64 = 0;
         for (found, sizes[0..found.len]) |*row, s| {
             row.bytes = s;
@@ -245,7 +245,7 @@ pub fn scan(app: app_mod.App, slots_root: []const u8) !Scan {
     const found = try orphans_mod.orphans(app.gpa, app.io, entries);
     const paths = try app.gpa.alloc([]const u8, found.len);
     for (found, paths) |e, *p| p.* = e.path;
-    const sizes = try disk.usage(app.gpa, app.io, paths);
+    const sizes = try disk.usage(app.gpa, app.io, app.launcher, paths);
     const out = try app.gpa.alloc(Orphan, found.len);
     for (found, sizes, out) |e, size, *o| o.* = .{ .name = e.name, .path = e.path, .main = e.main, .bytes = size };
     std.mem.sort(Orphan, out, {}, Orphan.bigger);
