@@ -92,8 +92,8 @@ pub const Fake = struct {
         const tool = call.tool();
         if (std.mem.eql(u8, tool, "xcrun")) return self.xcrun(gpa, l, call.argv[1..]);
         if (std.mem.eql(u8, tool, "du")) return self.du(gpa, l, call.argv[1..]);
-        if (std.mem.eql(u8, tool, "xcodebuild")) try self.products(call.argv[1..]);
         const cwd = call.cwd orelse ".";
+        if (std.mem.eql(u8, tool, "xcodebuild")) try self.products(cwd, call.argv[1..]);
         return self.done(gpa, l, self.status, try std.mem.replaceOwned(u8, self.arena, self.out, "{cwd}", cwd), try std.mem.replaceOwned(u8, self.arena, self.err, "{cwd}", cwd));
     }
 
@@ -120,12 +120,12 @@ pub const Fake = struct {
         return .{ .stdout = &.{}, .stderr = &.{}, .code = code };
     }
 
-    fn products(self: *Fake, args: []const []const u8) !void {
+    fn products(self: *Fake, cwd: []const u8, args: []const []const u8) !void {
         if (self.no_products) return;
         const dd = for (args, 0..) |word, i| {
             if (std.mem.eql(u8, word, "-derivedDataPath") and i + 1 < args.len) break args[i + 1];
         } else return;
-        const app = try std.fs.path.join(self.arena, &.{ dd, "Build/Products/Debug-iphonesimulator/App.app" });
+        const app = try std.fs.path.resolvePosix(self.arena, &.{ cwd, dd, "Build/Products/Debug-iphonesimulator/App.app" });
         try Io.Dir.cwd().createDirPath(self.io, app);
         try Io.Dir.cwd().writeFile(self.io, .{ .sub_path = try std.fs.path.join(self.arena, &.{ app, "Info.plist" }), .data = self.build });
     }
