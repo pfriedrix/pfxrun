@@ -110,11 +110,15 @@ Conventions inside a test:
   must not be a checkout, `GIT_CEILING_DIRECTORIES` (the temp folder sits inside this repo).
 - A command is tested through its `run` with an `App` whose `ui` writes into fixed buffers
   (`Bench` in `commands/build.zig` and `commands/slots.zig`); a fake `xcodebuild` is a shell
-  script on disk. `sim` is tested the same way through `Fake` in `commands/sim.zig`: every tool
-  it runs is a script in the test's folder (`Opts.tools`) that logs its call to `calls.log`,
-  and a test asserts on that log. Its `--build` tests make a real git checkout and build in a
-  real slot under the test's `PFXRUN_SLOTS`, with a fake `xcodebuild`. `forget`'s `Bench` does
-  the same with one fake `xcrun` that answers from `devices.json` and logs to `xcrun.log`.
+  script on disk. `sim` is tested through `Fake` in `commands/sim.zig` without a process:
+  `Opts.runner` answers every tool call in Zig, logs it as `xcrun simctl …`, `git -C …` and so
+  on, and keeps the simulator's state in files in the test's folder; `Opts.builder` stands in
+  for `build`, logs `xcodebuild <args>` as sim hands them over and writes the products. Its git
+  is a table of fake checkouts, not a repository. macOS charges ~60 ms for the first exec of a
+  freshly written script, so a script fake per test made these tests a minute long; only the
+  `--app` archive tests still run the real `/usr/bin/tar`. A slot's own mechanics are tested
+  in `commands/build.zig`, not through `sim`. `forget`'s `Bench` runs one script fake `xcrun`
+  that answers from `devices.json` and logs to `xcrun.log`.
 - Failure messages carry what a wrong answer costs, not just the mismatch.
 
 Do not "simplify" `build.zig`'s separate `test_mod`: reusing the executable's module makes

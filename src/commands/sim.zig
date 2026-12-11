@@ -1321,8 +1321,6 @@ fn assetStem(asset: []const u8) []const u8 {
     return if (stem.len == 0) asset else stem;
 }
 
-const sync = @import("../slot/sync.zig");
-
 const fx = struct {
     const io = std.testing.io;
     const udid = "A1B2C3D4-0000-1111-2222-333344445555";
@@ -1388,6 +1386,8 @@ const fx = struct {
 
 const Container = union(enum) { found, other_error, missing: u32 };
 
+const Refs = enum { listed, broken, none };
+
 const Knobs = struct {
     devices_json: []const u8 = fx.no_simulator,
     container: Container = .found,
@@ -1410,7 +1410,7 @@ const Knobs = struct {
     clone_fails: bool = false,
     park_install: bool = false,
     build_fails: bool = false,
-    branches: []const u8 = ":",
+    branches: Refs = .listed,
     destination: ?[]const u8 = null,
     workspace: ?[]const u8 = null,
     configuration: ?[]const u8 = null,
@@ -1419,183 +1419,90 @@ const Knobs = struct {
     without: ?[]const u8 = null,
 };
 
-const xcrun_script =
-    \\#!/bin/sh
-    \\printf 'xcrun %s\n' "$*" >> '{[dir]s}/calls.log'
-    \\keep() {{
-    \\  if [ -z "$key" ]; then return; fi
-    \\  n=$(cat '{[dir]s}/sticks/'"$key" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > '{[dir]s}/sticks/'"$key"
-    \\  if [ "$n" -ge {[stick_on]d} ]; then printf '%s' "$value" > '{[dir]s}/prefs/'"$key"; fi
-    \\  key=''
-    \\}}
-    \\load() {{
-    \\  d='{[dir]s}/disabled'; if [ "$1" != '{[udid]s}' ]; then d="$d-$1"; fi
-    \\  s='{[dir]s}/vartmp/com.apple.CoreSimulator.SimDevice.'"$1"'/disabled.plist'
-    \\  if [ -d "$d" ] || [ ! -f "$s" ]; then return; fi
-    \\  mkdir -p "$d"
-    \\  awk '{{ l = $0; if (match(l, /<key>[^<]*<\/key>/)) {{ k = substr(l, RSTART + 5, RLENGTH - 11); l = substr(l, RSTART + RLENGTH) }} if (k != "" && l ~ /<true\/>/) {{ print k; k = "" }} else if (k != "" && l ~ /<false\/>/) k = "" }}' "$s" | while IFS= read -r found; do : > "$d/$found"; done
-    \\}}
-    \\save() {{
-    \\  d='{[dir]s}/disabled'; e='{[dir]s}/enabled'; if [ "$1" != '{[udid]s}' ]; then d="$d-$1"; e="$e-$1"; fi
-    \\  if [ ! -d "$d" ] && [ ! -d "$e" ]; then return; fi
-    \\  s='{[dir]s}/vartmp/com.apple.CoreSimulator.SimDevice.'"$1"; mkdir -p "$s"
-    \\  {{
-    \\    printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">\n<dict>\n'
-    \\    for f in "$d"/*; do if [ -f "$f" ]; then printf '\t<key>%s</key>\n\t<true/>\n' "$(basename "$f")"; fi; done
-    \\    for f in "$e"/*; do if [ -f "$f" ]; then printf '\t<key>%s</key>\n\t<false/>\n' "$(basename "$f")"; fi; done
-    \\    printf '</dict>\n</plist>\n'
-    \\  }} > "$s/disabled.plist"
-    \\}}
-    \\case "$1 $2" in
-    \\"--sdk iphonesimulator")
-    \\  {[platform]s} ;;
-    \\"simctl list")
-    \\  if [ "$3" = devices ]; then cat '{[dir]s}/devices.json'; else cat '{[dir]s}/runtimes.json'; fi ;;
-    \\"simctl create")
-    \\  if [ "$3" = '{[template_name]s}' ]; then echo '{[template]s}'; else echo '{[udid]s}'; fi ;;
-    \\"simctl clone")
-    \\  {[clone]s} ;;
-    \\"simctl delete")
-    \\  {[delete]s} ;;
-    \\"simctl boot")
-    \\  {[forget]s}; load "$3" ;;
-    \\"simctl bootstatus")
-    \\  load "$3" ;;
-    \\"simctl shutdown")
-    \\  save "$3" ;;
-    \\"simctl install")
-    \\  {[install]s} ;;
-    \\"simctl uninstall")
-    \\  {[uninstall]s} ;;
-    \\"simctl get_app_container")
-    \\  if [ "$5" = data ]; then echo '{[dir]s}/container'; exit 0; fi
-    \\  {[container]s} ;;
-    \\"simctl launch")
-    \\  printf '%s\n%s\n%s\n' "${{SIMCTL_CHILD_DYLD_FRAMEWORK_PATH-unset}}" "${{SIMCTL_CHILD_ACME_MODE-unset}}" "${{PATH-unset}}" > '{[dir]s}/launch.env'
-    \\  n=$(cat '{[dir]s}/launches' 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > '{[dir]s}/launches'
-    \\  if [ "$n" -le {[launch_failures]d} ]; then echo 'An error was encountered processing the command (domain=NSPOSIXErrorDomain, code=3):' >&2; echo 'The request to open "com.example.acme" failed. No such process' >&2; exit 3; fi
-    \\  {[storekit]s}
-    \\  echo 'com.example.acme: 4242' ;;
-    \\"simctl spawn")
-    \\  service="${{6#system/}}"
-    \\  d='{[dir]s}/disabled'; e='{[dir]s}/enabled'; if [ "$3" != '{[udid]s}' ]; then d="$d-$3"; e="$e-$3"; fi
-    \\  case "$5" in
-    \\  print-disabled)
-    \\    printf '\n\tdisabled services = {{\n'
-    \\    for f in "$d"/*; do if [ -f "$f" ]; then printf '\t\t"%s" => disabled\n' "$(basename "$f")"; fi; done
-    \\    for f in "$e"/*; do if [ -f "$f" ]; then printf '\t\t"%s" => enabled\n' "$(basename "$f")"; fi; done
-    \\    printf '\t}}\n' ;;
-    \\  disable)
-    \\    mkdir -p "$d"; : > "$d/$service"; rm -f "${{e:?}}/${{service:?}}" ;;
-    \\  enable)
-    \\    mkdir -p "$e"; : > "$e/$service"; rm -f "${{d:?}}/${{service:?}}" ;;
-    \\  import)
-    \\    i=$(cat '{[dir]s}/imported/count'); i=$((i + 1)); echo "$i" > '{[dir]s}/imported/count'
-    \\    cp "$7" '{[dir]s}/imported/'"$i"
-    \\    open='<key>'; close='</key>'; key=''; value=''
-    \\    while IFS= read -r line; do
-    \\      case "$line" in
-    \\      "$open"*) keep; rest="${{line#"$open"}}"; key="${{rest%%"$close"*}}"; value="${{rest#*"$close"}}" ;;
-    \\      "</dict>") keep ;;
-    \\      esac
-    \\    done < "$7"
-    \\    keep ;;
-    \\  delete)
-    \\    rm -f '{[dir]s}/prefs/'"${{7:?}}" ;;
-    \\  export)
-    \\    printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">\n<dict>\n'
-    \\    for f in '{[dir]s}/prefs/'*; do if [ -f "$f" ]; then printf '<key>%s</key>\n%s\n' "$(basename "$f")" "$(cat "$f")"; fi; done
-    \\    printf '</dict>\n</plist>\n' ;;
-    \\  esac ;;
-    \\esac
-    \\exit 0
-    \\
-;
+const fake_commit = "4f2a9c1e7b3d5a8f0c6e2b9d4a7f1c3e5b8d0a2f";
+const clone_refused = "An error was encountered processing the command (domain=NSCocoaErrorDomain, code=640):\nThe volume is out of space.\n";
+const delete_refused = "An error was encountered processing the command (domain=com.apple.CoreSimulator.SimError, code=164):\nUnable to delete a device in the current state: Booted.\n";
+const container_other_error = "An error was encountered processing the command (domain=com.apple.CoreSimulator.SimError, code=405):\nUnable to lookup in current state: Shutdown\n";
+const container_missing = "An error was encountered processing the command (domain=NSPOSIXErrorDomain, code=2):\nNo such file or directory\n";
+const launch_refused = "An error was encountered processing the command (domain=NSPOSIXErrorDomain, code=3):\nThe request to open \"com.example.acme\" failed. No such process\n";
+const build_failed_lines = "CompileSwift normal arm64 /src/Main.swift\n/src/Main.swift:12:5: error: cannot find 'session' in scope\n** BUILD FAILED **\n";
 
-const sqlite_script =
-    \\#!/bin/sh
-    \\printf 'sqlite3 %s\n' "$*" >> '{[dir]s}/calls.log'
-    \\if [ "$1" = -readonly ]; then cat '{[dir]s}/tcc'; echo; exit 0; fi
-    \\{[write]s}
-    \\exit 0
-    \\
-;
+const Worktree = struct {
+    root: []const u8,
+    main: []const u8,
+    branch: ?[]const u8,
+};
 
-const sqlite_write =
-    \\case "$4" in
-    \\DELETE*) : > '{[dir]s}/tcc' ;;
-    \\INSERT*) printf '%s' "$4" | sed -n 's/.*VALUES ([^,]*, [^,]*, [^,]*, \([0-9]*\),.*/\1/p' | tr -d '\n' > '{[dir]s}/tcc' ;;
-    \\esac
-;
+const Built = struct {
+    cwd: []const u8,
+    products: []const u8,
+};
 
-const gh_script =
-    \\#!/bin/sh
-    \\printf 'gh %s\n' "$*" >> '{[dir]s}/calls.log'
-    \\case "$1 $2" in
-    \\"release view") cat '{[dir]s}/release.json' ;;
-    \\"release download") : > "$9/$7" ;;
-    \\esac
-    \\exit 0
-    \\
-;
+fn arg(args: []const []const u8, i: usize) []const u8 {
+    return if (i < args.len) args[i] else "";
+}
 
-const tar_script =
-    \\#!/bin/sh
-    \\printf 'tar %s\n' "$*" >> '{[dir]s}/calls.log'
-    \\if [ ! -f "$2" ]; then echo "tar: $2: Cannot open: No such file or directory" >&2; exit 1; fi
-    \\mkdir -p "$4/Acme.app" "$4/Aux.app"
-    \\printf 'com.example.acme' > "$4/Acme.app/Info.plist"
-    \\printf 'com.example.other' > "$4/Aux.app/Info.plist"
-    \\{[bundle_file]s}
-    \\exit 0
-    \\
-;
+fn answered(out: []const u8) Ran {
+    return .{ .ok = true, .out = out, .err = "" };
+}
 
-const plutil_script =
-    \\#!/bin/sh
-    \\case "$1 $2 $3 $4 $5" in
-    \\"-extract CFBundleIdentifier raw -o -"|"-extract MCMMetadataIdentifier raw -o -") cat "$6" ;;
-    \\*) echo "plutil: unexpected $*" >&2; exit 64 ;;
-    \\esac
-    \\
-;
+fn refusedWith(err: []const u8) Ran {
+    return .{ .ok = false, .out = "", .err = err };
+}
 
-const git_script =
-    \\#!/bin/sh
-    \\printf 'git %s\n' "$*" >> '{[dir]s}/calls.log'
-    \\case "$*" in
-    \\*"for-each-ref --format=%(refname:short) refs/heads") {[branches]s} ;;
-    \\esac
-    \\exec git "$@"
-    \\
-;
+fn present(path: []const u8) bool {
+    Io.Dir.cwd().access(fx.io, path, .{}) catch return false;
+    return true;
+}
 
-const xcodebuild_script =
-    \\#!/bin/sh
-    \\printf 'xcodebuild %s\n' "$*" >> '{[dir]s}/calls.log'
-    \\dd=''; cfg=''
-    \\while [ $# -gt 0 ]; do if [ "$1" = -derivedDataPath ]; then dd="$2"; fi; if [ "$1" = -configuration ]; then cfg="$2"; fi; shift; done
-    \\{[result]s}
-    \\
-;
+fn slurp(arena: Allocator, path: []const u8) ?[]const u8 {
+    return Io.Dir.cwd().readFileAlloc(fx.io, path, arena, .limited(16 << 20)) catch null;
+}
 
-const xcodebuild_succeeds =
-    \\mkdir -p "$dd/Build/Products/$cfg-iphonesimulator/Acme.app"
-    \\printf 'com.example.acme' > "$dd/Build/Products/$cfg-iphonesimulator/Acme.app/Info.plist"
-    \\printf 'products from the app' > "$dd/Build/Products/$cfg-iphonesimulator/Acme.app/Products.storekit"
-    \\echo '** BUILD SUCCEEDED **'
-;
+fn put(path: []const u8, data: []const u8) void {
+    if (std.fs.path.dirname(path)) |parent| Io.Dir.cwd().createDirPath(fx.io, parent) catch {};
+    Io.Dir.cwd().writeFile(fx.io, .{ .sub_path = path, .data = data }) catch {};
+}
 
-const xcodebuild_fails =
-    \\echo 'CompileSwift normal arm64 /src/Main.swift'
-    \\echo '/src/Main.swift:12:5: error: cannot find '"'"'session'"'"' in scope'
-    \\echo '** BUILD FAILED **'
-    \\exit 65
-;
+fn remove(path: []const u8) void {
+    Io.Dir.cwd().deleteFile(fx.io, path) catch {};
+}
 
-const clone_refused = "echo 'An error was encountered processing the command (domain=NSCocoaErrorDomain, code=640):' >&2; echo 'The volume is out of space.' >&2; exit 640";
-const delete_refused = "echo 'An error was encountered processing the command (domain=com.apple.CoreSimulator.SimError, code=164):' >&2; echo 'Unable to delete a device in the current state: Booted.' >&2; exit 164";
-const container_other_error = "echo 'An error was encountered processing the command (domain=com.apple.CoreSimulator.SimError, code=405):' >&2; echo 'Unable to lookup in current state: Shutdown' >&2; exit 149";
+fn removeTree(path: []const u8) void {
+    Io.Dir.cwd().deleteTree(fx.io, path) catch {};
+}
+
+fn isDir(path: []const u8) bool {
+    var dir = Io.Dir.cwd().openDir(fx.io, path, .{}) catch return false;
+    dir.close(fx.io);
+    return true;
+}
+
+fn filesIn(arena: Allocator, path: []const u8) Allocator.Error![]const []const u8 {
+    var found: std.ArrayList([]const u8) = .empty;
+    var dir = Io.Dir.cwd().openDir(fx.io, path, .{ .iterate = true }) catch return found.items;
+    defer dir.close(fx.io);
+    var entries = dir.iterate();
+    while (entries.next(fx.io) catch null) |entry| {
+        if (entry.kind != .file or entry.name.len == 0 or entry.name[0] == '.') continue;
+        try found.append(arena, try arena.dupe(u8, entry.name));
+    }
+    std.mem.sort([]const u8, found.items, {}, lessThan);
+    return found.items;
+}
+
+fn bump(arena: Allocator, path: []const u8) Allocator.Error!u32 {
+    const text = slurp(arena, path) orelse "0";
+    const n = (std.fmt.parseInt(u32, trim(text), 10) catch 0) + 1;
+    put(path, try std.fmt.allocPrint(arena, "{d}\n", .{n}));
+    return n;
+}
+
+fn dropLater(folder: []const u8, marker: []const u8) void {
+    fx.io.sleep(.fromMilliseconds(30), .awake) catch {};
+    removeTree(folder);
+    remove(marker);
+}
 
 const Fake = struct {
     arena_state: std.heap.ArenaAllocator,
@@ -1604,14 +1511,23 @@ const Fake = struct {
     dir: []const u8,
     knobs: Knobs,
     environ: std.process.Environ.Map,
-    tools: Tools,
     config_path: []const u8,
     checkout: []const u8,
     out: []const u8,
     err: []const u8,
+    mutex: Io.Mutex,
+    shared_state: std.heap.ArenaAllocator,
+    log: std.ArrayList([]const u8),
+    droppers: std.ArrayList(std.Thread),
+    worktrees: std.ArrayList(Worktree),
+    branches: std.ArrayList([]const u8),
+    built: ?Built,
+    real_tar: bool,
+    gh_denied: bool,
 
     fn init(self: *Fake, knobs: Knobs) !void {
         self.arena_state = .init(std.testing.allocator);
+        self.shared_state = .init(std.testing.allocator);
         self.tmp = std.testing.tmpDir(.{});
         const a = self.arena_state.allocator();
         self.arena = a;
@@ -1619,6 +1535,14 @@ const Fake = struct {
         self.knobs = knobs;
         self.out = "";
         self.err = "";
+        self.mutex = .init;
+        self.log = .empty;
+        self.droppers = .empty;
+        self.worktrees = .empty;
+        self.branches = .empty;
+        self.built = null;
+        self.real_tar = false;
+        self.gh_denied = false;
         self.environ = .init(a);
         try self.environ.put("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
         try self.environ.put("HOME", try self.path("home"));
@@ -1641,57 +1565,12 @@ const Fake = struct {
         try self.write(fx.other_group ++ fx.group_metadata, "group.com.example.other");
         if (knobs.storekit_group) try self.write(fx.storekit_holder ++ fx.group_metadata, "group.com.apple.storekit");
         if (knobs.storekit_held) try self.write(fx.storekit_config, fx.held_products);
-
-        const dir = self.dir;
-        const container = switch (knobs.container) {
-            .found => "exit 0",
-            .other_error => container_other_error,
-            .missing => |times| try std.fmt.allocPrint(a, "n=$(cat '{s}/containers' 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > '{s}/containers'; if [ \"$n\" -le {d} ]; then echo 'An error was encountered processing the command (domain=NSPOSIXErrorDomain, code=2):' >&2; echo 'No such file or directory' >&2; exit 2; fi; exit 0", .{ dir, dir, times }),
-        };
-        const platform = if (knobs.platform)
-            try std.fmt.allocPrint(a, "echo '{s}/Platforms/iPhoneSimulator.platform'", .{dir})
-        else
-            "echo 'xcrun: error: SDK iphonesimulator cannot be located' >&2; exit 1";
-        const dropping = try self.path("storekit-dropping");
-        const storekit = try std.fmt.allocPrint(a, "while [ -e '{s}' ]; do sleep 0.01; done; if [ -f '{s}' ]; then echo held; else echo absent; fi >> '{s}/storekit-at-launch'", .{ dropping, try self.path(fx.storekit_config), dir });
-        const uninstall = if (knobs.storekit_dropped)
-            try std.fmt.allocPrint(a, ": > '{s}'; ( sleep 0.03; rm -rf '{s}'; rm -f '{s}' ) </dev/null >/dev/null 2>&1 &", .{ dropping, std.fs.path.dirname(try self.path(fx.storekit_config)).?, dropping })
-        else
-            ":";
-        const install = if (knobs.park_install)
-            try std.fmt.allocPrint(a, ": > '{s}/parked-install'; i=0; while [ ! -e '{s}/go-install' ] && [ \"$i\" -lt 1000 ]; do sleep 0.01; i=$((i + 1)); done", .{ dir, dir })
-        else
-            ":";
-        const forget = if (knobs.services_persist) ":" else try std.fmt.allocPrint(a, "rm -rf '{s}/disabled' '{s}/vartmp'", .{ dir, dir });
-        const write_tcc = if (knobs.sqlite_keeps_writes) try std.fmt.allocPrint(a, sqlite_write, .{ .dir = dir }) else ":";
-        self.tools = .{
-            .xcrun = try self.script("xcrun", try std.fmt.allocPrint(a, xcrun_script, .{
-                .dir = dir,
-                .udid = fx.udid,
-                .template = fx.template_udid,
-                .template_name = fx.template_name,
-                .platform = platform,
-                .container = container,
-                .clone = if (knobs.clone_fails) clone_refused else "echo '" ++ fx.udid ++ "'",
-                .delete = if (knobs.delete_fails) delete_refused else ":",
-                .forget = forget,
-                .install = install,
-                .uninstall = uninstall,
-                .launch_failures = knobs.launch_failures,
-                .stick_on = knobs.preferences_stick_on,
-                .storekit = storekit,
-            })),
-            .sqlite3 = try self.script("sqlite3", try std.fmt.allocPrint(a, sqlite_script, .{ .dir = dir, .write = write_tcc })),
-            .gh = try self.script("gh", try std.fmt.allocPrint(a, gh_script, .{ .dir = dir })),
-            .tar = try self.script("tar", try std.fmt.allocPrint(a, tar_script, .{ .dir = dir, .bundle_file = if (knobs.bundle_storekit) "printf 'products from the app' > \"$4/Acme.app/Products.storekit\"" else ":" })),
-            .plutil = try self.script("plutil", plutil_script),
-            .git = try self.script("git", try std.fmt.allocPrint(a, git_script, .{ .dir = dir, .branches = knobs.branches })),
-            .xcodebuild = try self.script("xcodebuild", try std.fmt.allocPrint(a, xcodebuild_script, .{ .dir = dir, .result = if (knobs.build_fails) xcodebuild_fails else xcodebuild_succeeds })),
-        };
     }
 
     fn deinit(self: *Fake) void {
+        for (self.droppers.items) |thread| thread.join();
         self.tmp.cleanup();
+        self.shared_state.deinit();
         self.arena_state.deinit();
     }
 
@@ -1758,13 +1637,6 @@ const Fake = struct {
         return true;
     }
 
-    fn script(self: *Fake, tool: []const u8, body: []const u8) ![]const u8 {
-        const sub = try self.line("bin/{s}", .{tool});
-        try self.write(sub, body);
-        try self.tmp.dir.setFilePermissions(fx.io, sub, .fromMode(0o755), .{});
-        return self.path(sub);
-    }
-
     fn release(self: *Fake, updated_at: []const u8, digest: ?[]const u8) !void {
         const value = if (digest) |d| try self.line("\"{s}\"", .{d}) else "null";
         try self.write("release.json", try self.line("{{\"assets\":[{{\"name\":\"Acme-symbols.zip\",\"size\":1,\"digest\":\"{s}\",\"updatedAt\":\"2026-11-01T00:00:00Z\"}},{{\"name\":\"Acme.app.tar.gz\",\"size\":2048,\"digest\":{s},\"updatedAt\":\"{s}\"}}]}}", .{ fx.digest_b, value, updated_at }));
@@ -1772,15 +1644,24 @@ const Fake = struct {
 
     const Head = enum { branch, detached };
 
+    fn checkoutFiles(self: *Fake, root: []const u8) !void {
+        try self.write(try self.line("{s}/Acme.xcodeproj/project.pbxproj", .{root}), "");
+        try self.write(try self.line("{s}/App/Main.swift", .{root}), "let answer = 42\n");
+        try self.write(try self.line("{s}/.gitignore", .{root}), "DerivedData/\n");
+    }
+
     fn repo(self: *Fake, head: Head) !void {
-        try self.write("checkout/Acme.xcodeproj/project.pbxproj", "");
-        try self.write("checkout/App/Main.swift", "let answer = 42\n");
-        try self.write("checkout/.gitignore", "DerivedData/\n");
-        try sync.runGitForTest(self.arena, fx.io, self.checkout, &.{ "init", "-q", "-b", "main" });
-        try sync.runGitForTest(self.arena, fx.io, self.checkout, &.{ "add", "-A" });
-        try sync.runGitForTest(self.arena, fx.io, self.checkout, &.{ "commit", "-q", "-m", "first" });
-        try sync.runGitForTest(self.arena, fx.io, self.checkout, &.{ "checkout", "-q", "-b", "feature/acme-12-x" });
-        if (head == .detached) try sync.runGitForTest(self.arena, fx.io, self.checkout, &.{ "checkout", "-q", "--detach" });
+        try self.checkoutFiles("checkout");
+        try self.branches.appendSlice(self.arena, &.{ "main", "feature/acme-12-x" });
+        try self.worktrees.append(self.arena, .{ .root = self.checkout, .main = self.checkout, .branch = if (head == .branch) "feature/acme-12-x" else null });
+    }
+
+    fn worktree(self: *Fake, sub: []const u8, branch: []const u8) ![]const u8 {
+        try self.checkoutFiles(sub);
+        try self.branches.append(self.arena, branch);
+        const root = try self.path(sub);
+        try self.worktrees.append(self.arena, .{ .root = root, .main = self.checkout, .branch = branch });
+        return root;
     }
 
     fn shell(self: *Fake, command: []const u8) !void {
@@ -1792,7 +1673,7 @@ const Fake = struct {
     }
 
     fn realTar(self: *Fake) !void {
-        self.tools.tar = try self.script("tar", try self.line("#!/bin/sh\nprintf 'tar %s\\n' \"$*\" >> '{s}/calls.log'\nexec /usr/bin/tar \"$@\"\n", .{self.dir}));
+        self.real_tar = true;
     }
 
     fn archive(self: *Fake, name: []const u8, with_acme: bool) ![]const u8 {
@@ -1801,7 +1682,8 @@ const Fake = struct {
             try self.write("bundle/Acme.app/Info.plist", fx.bundle);
             try self.write("bundle/Acme.app/Products.storekit", fx.bundle_products);
             try self.write("bundle/Acme.app/Frameworks/Kit.framework/Versions/A/Kit", "kit");
-            try self.shell(try self.line("cd '{s}/bundle/Acme.app/Frameworks/Kit.framework' && ln -s A Versions/Current && ln -s Versions/Current/Kit Kit", .{self.dir}));
+            try self.tmp.dir.symLink(fx.io, "A", "bundle/Acme.app/Frameworks/Kit.framework/Versions/Current", .{});
+            try self.tmp.dir.symLink(fx.io, "Versions/Current/Kit", "bundle/Acme.app/Frameworks/Kit.framework/Kit", .{});
         }
         try self.write("bundle/Aux.app/Info.plist", "com.example.other");
         const bundle = try self.path("bundle");
@@ -1815,7 +1697,13 @@ const Fake = struct {
     }
 
     fn opts(self: *Fake) !Opts {
-        return .{ .config = self.config_path, .tools = self.tools, .timing = fx.fast, .launchd_dir = try self.path("vartmp") };
+        return .{
+            .config = self.config_path,
+            .timing = fx.fast,
+            .launchd_dir = try self.path("vartmp"),
+            .runner = .{ .context = self, .run = answer },
+            .builder = .{ .context = self, .build = build },
+        };
     }
 
     fn buildOpts(self: *Fake) !Opts {
@@ -1867,13 +1755,10 @@ const Fake = struct {
     }
 
     fn calls(self: *Fake) ![]const []const u8 {
-        if (!self.exists("calls.log")) return &.{};
-        const text = try self.read("calls.log");
+        self.mutex.lockUncancelable(fx.io);
+        defer self.mutex.unlock(fx.io);
         var out: std.ArrayList([]const u8) = .empty;
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        while (lines.next()) |entry| {
-            if (entry.len > 0) try out.append(self.arena, entry);
-        }
+        for (self.log.items) |entry| try out.append(self.arena, try self.arena.dupe(u8, entry));
         return out.items;
     }
 
@@ -1885,7 +1770,9 @@ const Fake = struct {
     }
 
     fn reset(self: *Fake) !void {
-        try self.write("calls.log", "");
+        self.mutex.lockUncancelable(fx.io);
+        self.log.clearRetainingCapacity();
+        self.mutex.unlock(fx.io);
         try self.write("imported/count", "0");
     }
 
@@ -1912,6 +1799,348 @@ const Fake = struct {
 
     fn select(self: *Fake) ![]const u8 {
         return self.line("sqlite3 -readonly -cmd .timeout 5000 {s} SELECT auth_value FROM access WHERE " ++ fx.tracking_row ++ ";", .{try self.path(fx.tcc_db)});
+    }
+
+    fn record(self: *Fake, tool: []const u8, args: []const []const u8) Allocator.Error!void {
+        const a = self.shared_state.allocator();
+        const joined = try std.mem.join(a, " ", args);
+        try self.log.append(a, try std.fmt.allocPrint(a, "{s} {s}", .{ tool, joined }));
+    }
+
+    fn at(self: *Fake, arena: Allocator, sub: []const u8) Allocator.Error![]const u8 {
+        return std.fs.path.join(arena, &.{ self.dir, sub });
+    }
+
+    fn answer(context: *anyopaque, arena: Allocator, tool: Tool, args: []const []const u8, environ: *const std.process.Environ.Map) Allocator.Error!Ran {
+        const self: *Fake = @ptrCast(@alignCast(context));
+        self.mutex.lockUncancelable(fx.io);
+        defer self.mutex.unlock(fx.io);
+        return switch (tool) {
+            .xcrun => self.xcrun(arena, args, environ),
+            .sqlite3 => self.sqlite3(arena, args),
+            .gh => self.gh(arena, args),
+            .tar => self.tar(arena, args),
+            .plutil => plutil(arena, args),
+            .git => self.git(arena, args),
+        };
+    }
+
+    fn unlocked(self: *Fake) void {
+        self.mutex.unlock(fx.io);
+    }
+
+    fn relocked(self: *Fake) void {
+        self.mutex.lockUncancelable(fx.io);
+    }
+
+    fn xcrun(self: *Fake, arena: Allocator, args: []const []const u8, environ: *const std.process.Environ.Map) Allocator.Error!Ran {
+        try self.record("xcrun", args);
+        const k = self.knobs;
+        if (eql(arg(args, 0), "--sdk") and eql(arg(args, 1), "iphonesimulator")) {
+            if (!k.platform) return refusedWith("xcrun: error: SDK iphonesimulator cannot be located\n");
+            return answered(try std.fmt.allocPrint(arena, "{s}/Platforms/iPhoneSimulator.platform\n", .{self.dir}));
+        }
+        if (!eql(arg(args, 0), "simctl")) return answered("");
+        const verb = arg(args, 1);
+        const udid = arg(args, 2);
+        if (eql(verb, "list")) {
+            return answered(slurp(arena, try self.at(arena, if (eql(udid, "devices")) "devices.json" else "runtimes.json")) orelse "");
+        }
+        if (eql(verb, "create")) return answered(if (eql(udid, fx.template_name)) fx.template_udid ++ "\n" else fx.udid ++ "\n");
+        if (eql(verb, "clone")) return if (k.clone_fails) refusedWith(clone_refused) else answered(fx.udid ++ "\n");
+        if (eql(verb, "delete")) return if (k.delete_fails) refusedWith(delete_refused) else answered("");
+        if (eql(verb, "boot")) {
+            if (!k.services_persist) {
+                removeTree(try self.at(arena, "disabled"));
+                removeTree(try self.at(arena, "vartmp"));
+            }
+            try self.load(arena, udid);
+            return answered("");
+        }
+        if (eql(verb, "bootstatus")) {
+            try self.load(arena, udid);
+            return answered("");
+        }
+        if (eql(verb, "shutdown")) {
+            try self.save(arena, udid);
+            return answered("");
+        }
+        if (eql(verb, "install")) {
+            if (k.park_install) {
+                put(try self.at(arena, "parked-install"), "");
+                const go = try self.at(arena, "go-install");
+                self.unlocked();
+                defer self.relocked();
+                var i: usize = 0;
+                while (!present(go) and i < 1000) : (i += 1) fx.io.sleep(.fromMilliseconds(10), .awake) catch {};
+            }
+            return answered("");
+        }
+        if (eql(verb, "uninstall")) {
+            if (k.storekit_dropped) {
+                const a = self.shared_state.allocator();
+                const marker = try self.at(a, "storekit-dropping");
+                const folder = std.fs.path.dirname(try self.at(a, fx.storekit_config)).?;
+                put(marker, "");
+                const thread = std.Thread.spawn(.{}, dropLater, .{ folder, marker }) catch {
+                    dropLater(folder, marker);
+                    return answered("");
+                };
+                try self.droppers.append(a, thread);
+            }
+            return answered("");
+        }
+        if (eql(verb, "get_app_container")) {
+            if (eql(arg(args, 4), "data")) return answered(try std.fmt.allocPrint(arena, "{s}/container\n", .{self.dir}));
+            return switch (k.container) {
+                .found => answered(""),
+                .other_error => refusedWith(container_other_error),
+                .missing => |times| if (try bump(arena, try self.at(arena, "containers")) <= times) refusedWith(container_missing) else answered(""),
+            };
+        }
+        if (eql(verb, "launch")) return self.launch(arena, environ);
+        if (eql(verb, "spawn")) return self.spawn(arena, args);
+        return answered("");
+    }
+
+    fn launch(self: *Fake, arena: Allocator, environ: *const std.process.Environ.Map) Allocator.Error!Ran {
+        put(try self.at(arena, "launch.env"), try std.fmt.allocPrint(arena, "{s}\n{s}\n{s}\n", .{
+            environ.get("SIMCTL_CHILD_DYLD_FRAMEWORK_PATH") orelse "unset",
+            environ.get("SIMCTL_CHILD_ACME_MODE") orelse "unset",
+            environ.get("PATH") orelse "unset",
+        }));
+        if (try bump(arena, try self.at(arena, "launches")) <= self.knobs.launch_failures) return refusedWith(launch_refused);
+        const dropping = try self.at(arena, "storekit-dropping");
+        {
+            self.unlocked();
+            defer self.relocked();
+            while (present(dropping)) fx.io.sleep(.fromMilliseconds(10), .awake) catch {};
+        }
+        const seen = try self.at(arena, "storekit-at-launch");
+        const before = slurp(arena, seen) orelse "";
+        const now: []const u8 = if (present(try self.at(arena, fx.storekit_config))) "held\n" else "absent\n";
+        put(seen, try std.mem.concat(arena, u8, &.{ before, now }));
+        return answered("com.example.acme: 4242\n");
+    }
+
+    fn serviceDirs(self: *Fake, arena: Allocator, udid: []const u8) Allocator.Error![2][]const u8 {
+        if (eql(udid, fx.udid)) return .{ try self.at(arena, "disabled"), try self.at(arena, "enabled") };
+        return .{
+            try self.at(arena, try std.fmt.allocPrint(arena, "disabled-{s}", .{udid})),
+            try self.at(arena, try std.fmt.allocPrint(arena, "enabled-{s}", .{udid})),
+        };
+    }
+
+    fn statePath(self: *Fake, arena: Allocator, udid: []const u8) Allocator.Error![]const u8 {
+        return self.at(arena, try std.fmt.allocPrint(arena, "vartmp/com.apple.CoreSimulator.SimDevice.{s}/disabled.plist", .{udid}));
+    }
+
+    fn load(self: *Fake, arena: Allocator, udid: []const u8) Allocator.Error!void {
+        const d = (try self.serviceDirs(arena, udid))[0];
+        const text = slurp(arena, try self.statePath(arena, udid)) orelse return;
+        if (isDir(d)) return;
+        Io.Dir.cwd().createDirPath(fx.io, d) catch {};
+        var key: []const u8 = "";
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |raw| {
+            var rest = raw;
+            if (std.mem.indexOf(u8, rest, "<key>")) |open| {
+                if (std.mem.indexOfPos(u8, rest, open, "</key>")) |close| {
+                    key = rest[open + "<key>".len .. close];
+                    rest = rest[close + "</key>".len ..];
+                }
+            }
+            if (key.len > 0 and std.mem.indexOf(u8, rest, "<true/>") != null) {
+                put(try std.fs.path.join(arena, &.{ d, key }), "");
+                key = "";
+            } else if (key.len > 0 and std.mem.indexOf(u8, rest, "<false/>") != null) {
+                key = "";
+            }
+        }
+    }
+
+    fn save(self: *Fake, arena: Allocator, udid: []const u8) Allocator.Error!void {
+        const dirs = try self.serviceDirs(arena, udid);
+        if (!isDir(dirs[0]) and !isDir(dirs[1])) return;
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(arena, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n");
+        for (try filesIn(arena, dirs[0])) |service| try text.print(arena, "\t<key>{s}</key>\n\t<true/>\n", .{service});
+        for (try filesIn(arena, dirs[1])) |service| try text.print(arena, "\t<key>{s}</key>\n\t<false/>\n", .{service});
+        try text.appendSlice(arena, "</dict>\n</plist>\n");
+        put(try self.statePath(arena, udid), text.items);
+    }
+
+    fn spawn(self: *Fake, arena: Allocator, args: []const []const u8) Allocator.Error!Ran {
+        const dirs = try self.serviceDirs(arena, arg(args, 2));
+        const target = arg(args, 5);
+        const service = if (std.mem.startsWith(u8, target, "system/")) target["system/".len..] else target;
+        const verb = arg(args, 4);
+        if (eql(verb, "print-disabled")) {
+            var text: std.ArrayList(u8) = .empty;
+            try text.appendSlice(arena, "\n\tdisabled services = {\n");
+            for (try filesIn(arena, dirs[0])) |name| try text.print(arena, "\t\t\"{s}\" => disabled\n", .{name});
+            for (try filesIn(arena, dirs[1])) |name| try text.print(arena, "\t\t\"{s}\" => enabled\n", .{name});
+            try text.appendSlice(arena, "\t}\n");
+            return answered(text.items);
+        }
+        if (eql(verb, "disable") or eql(verb, "enable")) {
+            const disabling = eql(verb, "disable");
+            const on = if (disabling) dirs[0] else dirs[1];
+            const off = if (disabling) dirs[1] else dirs[0];
+            put(try std.fs.path.join(arena, &.{ on, service }), "");
+            remove(try std.fs.path.join(arena, &.{ off, service }));
+            return answered("");
+        }
+        if (eql(verb, "import")) {
+            const n = try bump(arena, try self.at(arena, "imported/count"));
+            const text = slurp(arena, arg(args, 6)) orelse "";
+            put(try self.at(arena, try std.fmt.allocPrint(arena, "imported/{d}", .{n})), text);
+            var lines = std.mem.splitScalar(u8, text, '\n');
+            while (lines.next()) |entry| {
+                if (!std.mem.startsWith(u8, entry, "<key>")) continue;
+                const rest = entry["<key>".len..];
+                const close = std.mem.indexOf(u8, rest, "</key>") orelse continue;
+                const key = rest[0..close];
+                if (key.len == 0) continue;
+                const sticks = try self.at(arena, try std.fmt.allocPrint(arena, "sticks/{s}", .{key}));
+                if (try bump(arena, sticks) >= self.knobs.preferences_stick_on) {
+                    put(try self.at(arena, try std.fmt.allocPrint(arena, "prefs/{s}", .{key})), rest[close + "</key>".len ..]);
+                }
+            }
+            return answered("");
+        }
+        if (eql(verb, "delete")) {
+            remove(try self.at(arena, try std.fmt.allocPrint(arena, "prefs/{s}", .{arg(args, 6)})));
+            return answered("");
+        }
+        if (eql(verb, "export")) {
+            const prefs = try self.at(arena, "prefs");
+            var text: std.ArrayList(u8) = .empty;
+            try text.appendSlice(arena, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n");
+            for (try filesIn(arena, prefs)) |key| {
+                const value = slurp(arena, try std.fs.path.join(arena, &.{ prefs, key })) orelse "";
+                try text.print(arena, "<key>{s}</key>\n{s}\n", .{ key, std.mem.trimEnd(u8, value, "\n") });
+            }
+            try text.appendSlice(arena, "</dict>\n</plist>\n");
+            return answered(text.items);
+        }
+        return answered("");
+    }
+
+    fn sqlite3(self: *Fake, arena: Allocator, args: []const []const u8) Allocator.Error!Ran {
+        try self.record("sqlite3", args);
+        const tcc = try self.at(arena, "tcc");
+        if (eql(arg(args, 0), "-readonly")) return answered(try std.mem.concat(arena, u8, &.{ slurp(arena, tcc) orelse "", "\n" }));
+        if (!self.knobs.sqlite_keeps_writes) return answered("");
+        const statement = arg(args, 3);
+        if (std.mem.startsWith(u8, statement, "DELETE")) {
+            put(tcc, "");
+        } else if (std.mem.startsWith(u8, statement, "INSERT")) {
+            const values = std.mem.lastIndexOf(u8, statement, "VALUES (") orelse return answered("");
+            var fields = std.mem.splitSequence(u8, statement[values + "VALUES (".len ..], ", ");
+            for (0..3) |_| _ = fields.next();
+            const value = fields.next() orelse "";
+            const digits = value[0 .. std.mem.indexOfNone(u8, value, "0123456789") orelse value.len];
+            put(tcc, digits);
+        }
+        return answered("");
+    }
+
+    fn gh(self: *Fake, arena: Allocator, args: []const []const u8) Allocator.Error!Ran {
+        if (self.gh_denied) return refusedWith("HTTP 404: Not Found\n");
+        try self.record("gh", args);
+        const verb = try std.fmt.allocPrint(arena, "{s} {s}", .{ arg(args, 0), arg(args, 1) });
+        if (eql(verb, "release view")) return answered(slurp(arena, try self.at(arena, "release.json")) orelse "");
+        if (eql(verb, "release download")) put(try std.fs.path.join(arena, &.{ arg(args, 8), arg(args, 6) }), "");
+        return answered("");
+    }
+
+    fn tar(self: *Fake, arena: Allocator, args: []const []const u8) Allocator.Error!Ran {
+        try self.record("tar", args);
+        if (self.real_tar) {
+            const argv = try arena.alloc([]const u8, args.len + 1);
+            argv[0] = "/usr/bin/tar";
+            @memcpy(argv[1..], args);
+            const result = std.process.run(arena, fx.io, .{ .argv = argv }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return refusedWith("tar could not be started"),
+            };
+            return .{ .ok = result.term.success(), .out = result.stdout, .err = result.stderr };
+        }
+        const archive_path = arg(args, 1);
+        if (!present(archive_path)) return refusedWith(try std.fmt.allocPrint(arena, "tar: {s}: Cannot open: No such file or directory\n", .{archive_path}));
+        const into = arg(args, 3);
+        put(try std.fs.path.join(arena, &.{ into, "Acme.app", "Info.plist" }), fx.bundle);
+        put(try std.fs.path.join(arena, &.{ into, "Aux.app", "Info.plist" }), "com.example.other");
+        if (self.knobs.bundle_storekit) put(try std.fs.path.join(arena, &.{ into, "Acme.app", "Products.storekit" }), fx.bundle_products);
+        return answered("");
+    }
+
+    fn plutil(arena: Allocator, args: []const []const u8) Allocator.Error!Ran {
+        const head = try std.mem.join(arena, " ", args[0..@min(args.len, 5)]);
+        if (!eql(head, "-extract CFBundleIdentifier raw -o -") and !eql(head, "-extract MCMMetadataIdentifier raw -o -")) {
+            return refusedWith(try std.fmt.allocPrint(arena, "plutil: unexpected {s}\n", .{try std.mem.join(arena, " ", args)}));
+        }
+        const file = arg(args, 5);
+        return if (slurp(arena, file)) |text| answered(text) else refusedWith(try std.fmt.allocPrint(arena, "cat: {s}: No such file or directory\n", .{file}));
+    }
+
+    fn git(self: *Fake, arena: Allocator, args: []const []const u8) Allocator.Error!Ran {
+        try self.record("git", args);
+        if (!eql(arg(args, 0), "-C")) return refusedWith("git: the fake answers only git -C\n");
+        const from = arg(args, 1);
+        var found: ?Worktree = null;
+        for (self.worktrees.items) |tree| {
+            const inside = eql(from, tree.root) or (std.mem.startsWith(u8, from, tree.root) and from.len > tree.root.len and from[tree.root.len] == '/');
+            if (inside and (found == null or tree.root.len > found.?.root.len)) found = tree;
+        }
+        const tree = found orelse return refusedWith("fatal: not a git repository (or any of the parent directories): .git\n");
+        const asked = try std.mem.join(arena, " ", args[2..]);
+        if (eql(asked, "rev-parse --show-toplevel")) return answered(try std.fmt.allocPrint(arena, "{s}\n", .{tree.root}));
+        if (eql(asked, "rev-parse --abbrev-ref HEAD")) return answered(try std.fmt.allocPrint(arena, "{s}\n", .{tree.branch orelse "HEAD"}));
+        if (eql(asked, "rev-parse --path-format=absolute --git-common-dir")) return answered(try std.fmt.allocPrint(arena, "{s}/.git\n", .{tree.main}));
+        if (eql(asked, "rev-parse HEAD")) return answered(fake_commit ++ "\n");
+        if (eql(asked, "for-each-ref --format=%(refname:short) refs/heads")) {
+            return switch (self.knobs.branches) {
+                .broken => .{ .ok = false, .out = "main\n", .err = "fatal: bad object refs/heads/broken\n" },
+                .none => answered(""),
+                .listed => listed: {
+                    const sorted = try arena.dupe([]const u8, self.branches.items);
+                    std.mem.sort([]const u8, sorted, {}, lessThan);
+                    var text: std.ArrayList(u8) = .empty;
+                    for (sorted) |branch| try text.print(arena, "{s}\n", .{branch});
+                    break :listed answered(text.items);
+                },
+            };
+        }
+        return refusedWith(try std.fmt.allocPrint(arena, "git: the fake does not answer {s}\n", .{asked}));
+    }
+
+    fn build(context: *anyopaque, app: app_mod.App, o: build_cmd.Opts) u8 {
+        const self: *Fake = @ptrCast(@alignCast(context));
+        const arena = app.gpa;
+        {
+            self.mutex.lockUncancelable(fx.io);
+            defer self.mutex.unlock(fx.io);
+            self.record("xcodebuild", o.argv[1..]) catch return 1;
+            const a = self.shared_state.allocator();
+            self.built = .{ .cwd = a.dupe(u8, o.cwd orelse "") catch return 1, .products = a.dupe(u8, o.products orelse "") catch return 1 };
+        }
+        app.ui.info("pfxrun: slot 1: synced 0 changed files in 0ms", .{});
+        const log = o.log.?;
+        if (self.knobs.build_fails) {
+            log.writeAll(build_failed_lines) catch {};
+            return 65;
+        }
+        var configuration: []const u8 = "";
+        for (o.argv, 0..) |word, i| {
+            if (eql(word, "-configuration") and i + 1 < o.argv.len) configuration = o.argv[i + 1];
+        }
+        const products = std.fs.path.join(arena, &.{ o.cwd.?, o.products.?, "Build", "Products", std.fmt.allocPrint(arena, "{s}-iphonesimulator", .{configuration}) catch return 1, "Acme.app" }) catch return 1;
+        put(std.fs.path.join(arena, &.{ products, "Info.plist" }) catch return 1, fx.bundle);
+        put(std.fs.path.join(arena, &.{ products, "Products.storekit" }) catch return 1, fx.bundle_products);
+        log.writeAll("** BUILD SUCCEEDED **\n") catch {};
+        return 0;
     }
 };
 
@@ -2475,7 +2704,7 @@ test "a release without the app's asset stops sim naming the release, the reposi
     try expectMentions(message, &.{ "latest", "example/acme", "Acme.app.tar.gz" });
     try std.testing.expectEqual(@as(usize, 0), count(try fake.calls(), "gh release download"));
 
-    fake.tools.gh = try fake.script("gh", "#!/bin/sh\necho 'HTTP 404: Not Found' >&2\nexit 1\n");
+    fake.gh_denied = true;
     const denied = try fake.refused(try fake.opts(), code.release_failed, "release_failed");
     try expectMentions(denied, &.{ "gh auth login", "example/acme", "HTTP 404: Not Found" });
 }
@@ -2868,8 +3097,9 @@ test "--build builds the checkout's scheme in a build slot for the simulator it 
         "xcrun simctl clone " ++ fx.template_udid ++ " " ++ fx.branch_name,
         try fake.line("git -C {s} rev-parse HEAD", .{root}),
     }, calls[0..9]);
-    try std.testing.expect(std.mem.startsWith(u8, calls[9], "xcodebuild -project "));
-    try expectMentions(calls[9], &.{ "-scheme App -configuration Debug -destination platform=iOS Simulator,id=" ++ fx.udid ++ " ACME_BUILD=7 build COMPILATION_CACHE_CAS_PATH=", " -derivedDataPath ", try fake.path("slots") });
+    try std.testing.expectEqualStrings("xcodebuild -project Acme.xcodeproj -scheme App -configuration Debug -destination platform=iOS Simulator,id=" ++ fx.udid ++ " ACME_BUILD=7 build", calls[9]);
+    try std.testing.expectEqualStrings(root, fake.built.?.cwd);
+    try std.testing.expectEqualStrings("DerivedData", fake.built.?.products);
     try expectCalls(&.{
         "xcrun simctl bootstatus " ++ fx.udid ++ " -b",
         "xcrun simctl terminate " ++ fx.udid ++ " " ++ fx.bundle,
@@ -2893,8 +3123,7 @@ test "--build records the config's simulator name under the repository's main ch
     try fake.init(.{ .devices_json = fx.template_simulators });
     defer fake.deinit();
     try fake.repo(.branch);
-    const linked = try fake.path("linked");
-    try sync.runGitForTest(fake.arena, fx.io, fake.checkout, &.{ "worktree", "add", "-q", linked, "-b", "feature/acme-13" });
+    const linked = try fake.worktree("linked", "feature/acme-13");
 
     var o = try fake.buildOpts();
     o.checkout = linked;
@@ -2959,7 +3188,7 @@ test "the cleanup of --build, run by the branch's own simulator or its second, d
 }
 
 test "when git names no branch, --build deletes no simulator, so a failed listing never takes every branch for gone" {
-    for ([_][]const u8{ "echo 'main'; echo 'fatal: bad object refs/heads/broken' >&2; exit 128", "exit 0" }) |branches| {
+    for ([_]Refs{ .broken, .none }) |branches| {
         var fake: Fake = undefined;
         try fake.init(.{ .devices_json = comptime fx.listed(fx.device(fx.udid, fx.branch_name, "Shutdown") ++ "," ++ cleanup_others), .branches = branches });
         defer fake.deinit();
