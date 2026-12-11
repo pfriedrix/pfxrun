@@ -76,6 +76,17 @@ pub const Want = struct {
     slots: u32,
     wait_seconds: u32,
     watch: ?Watch = null,
+    pause: ?Pause = null,
+};
+
+pub const Pause = struct {
+    context: *anyopaque,
+    wait: *const fn (context: *anyopaque) void,
+
+    fn between(self: ?Pause, io: std.Io) void {
+        if (self) |p| return p.wait(p.context);
+        io.sleep(.fromSeconds(2), .awake) catch {};
+    }
 };
 
 pub const Waiting = union(enum) {
@@ -170,11 +181,11 @@ pub fn take(app: app_mod.App, g: git_mod.Git, want: Want) !Outcome {
             app.ui.flush();
             last_note = now;
         }
-        app.io.sleep(.fromSeconds(2), .awake) catch {};
+        Pause.between(want.pause, app.io);
     }
 }
 
-pub fn permit(app: app_mod.App, slots_root: []const u8, jobs: u32, holder: lock.Holder, wait_seconds: u32, watch: ?Watch) !?lock.Held {
+pub fn permit(app: app_mod.App, slots_root: []const u8, jobs: u32, holder: lock.Holder, wait_seconds: u32, watch: ?Watch, pause: ?Pause) !?lock.Held {
     const started = app_mod.nowSeconds(app.io);
     var told = false;
     const count = @max(jobs, 1);
@@ -203,7 +214,7 @@ pub fn permit(app: app_mod.App, slots_root: []const u8, jobs: u32, holder: lock.
             app.ui.flush();
             told = true;
         }
-        app.io.sleep(.fromSeconds(2), .awake) catch {};
+        Pause.between(pause, app.io);
     }
 }
 

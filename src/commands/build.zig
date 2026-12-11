@@ -21,6 +21,7 @@ pub const Opts = struct {
     products: ?[]const u8 = null,
     log: ?*Io.Writer = null,
     watch: ?acquire.Watch = null,
+    pause: ?acquire.Pause = null,
 };
 
 pub const code = struct {
@@ -142,6 +143,7 @@ pub fn run(base: app_mod.App, opts: Opts) u8 {
         .slots = cfg.slots,
         .wait_seconds = cfg.slotWait,
         .watch = opts.watch,
+        .pause = opts.pause,
     }) catch return refuse(app, code.sync_failed, "sync_failed", "Could not take a slot in {s}.", .{repo.dir});
     const taken = switch (outcome) {
         .taken => |t| t,
@@ -154,7 +156,7 @@ pub fn run(base: app_mod.App, opts: Opts) u8 {
         },
     };
     defer taken.held.release(app.io);
-    return inSlot(app, g, cfg, slots_root, taken, .{ .top = top, .head = head, .cwd = cwd, .argv = argv, .holder = holder, .products = products, .log = opts.log, .watch = opts.watch });
+    return inSlot(app, g, cfg, slots_root, taken, .{ .top = top, .head = head, .cwd = cwd, .argv = argv, .holder = holder, .products = products, .log = opts.log, .watch = opts.watch, .pause = opts.pause });
 }
 
 fn inPlace(app: app_mod.App, argv: []const []const u8, cwd: []const u8, products: ?[]const u8) u8 {
@@ -171,6 +173,7 @@ const Call = struct {
     products: ?[]const u8 = null,
     log: ?*Io.Writer = null,
     watch: ?acquire.Watch = null,
+    pause: ?acquire.Pause = null,
 };
 
 fn ensureCheckout(app: app_mod.App, g: git.Git, slot: home.Slot, top: []const u8, head: []const u8) bool {
@@ -219,7 +222,7 @@ fn inSlot(app: app_mod.App, g: git.Git, cfg: config.Config, slots_root: []const 
         return code.tool_missing;
     const mapped = if (xcode) args_mod.withSharedCache(app.gpa, plain, slot.cache) catch return code.tool_missing else plain;
 
-    const permit = acquire.permit(app, slots_root, cfg.slotJobs, call.holder, cfg.slotWait, call.watch) catch null;
+    const permit = acquire.permit(app, slots_root, cfg.slotJobs, call.holder, cfg.slotWait, call.watch, call.pause) catch null;
     const held = permit orelse
         return refuse(app, code.slots_busy, "slots_busy", "{d} builds kept running on this Mac for {d}s; run the same command again.", .{ cfg.slotJobs, cfg.slotWait });
 
@@ -666,6 +669,43 @@ const Heard = struct {
     }
 };
 
+const FreeOnPause = struct {
+    held: ?lock.Held,
+    pauses: usize = 0,
+
+    fn pause(self: *FreeOnPause) acquire.Pause {
+        return .{ .context = self, .wait = onPause };
+    }
+
+    fn onPause(context: *anyopaque) void {
+        const self: *FreeOnPause = @ptrCast(@alignCast(context));
+        self.pauses += 1;
+        if (self.held) |held| held.release(std.testing.io);
+        self.held = null;
+    }
+};
+
+fn expectInOrder(text: []const u8, lines: []const []const u8) !void {
+    var at: usize = 0;
+    for (lines) |line| {
+        const found = std.mem.indexOfPos(u8, text, at, line) orelse {
+            std.debug.print("\"{s}\" is missing or out of order:\n{s}\n", .{ line, text });
+            return error.TestUnexpectedResult;
+        };
+        at = found + line.len;
+    }
+}
+
+fn waitedSeconds(err: []const u8, prefix: []const u8) !i64 {
+    const at = std.mem.indexOf(u8, err, prefix) orelse {
+        std.debug.print("no line says how long the build waited:\n{s}\n", .{err});
+        return error.TestUnexpectedResult;
+    };
+    const rest = err[at + prefix.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, 's') orelse return error.TestUnexpectedResult;
+    return std.fmt.parseInt(i64, rest[0..end], 10);
+}
+
 test "a caller that watches the wait for a slot hears when it begins and ends, and pfxrun prints no waiting lines of its own" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -674,33 +714,23 @@ test "a caller that watches the wait for a slot hears when it begins and ends, a
     defer tmp.cleanup();
     var b: Bench = undefined;
     try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
-    try b.config("{\"slots\": 1, \"slotWait\": 1}");
+    try b.config("{\"slots\": 1, \"slotWait\": 30}");
 
     const repo = try home.repo(arena, b.environ.get("PFXRUN_SLOTS").?, b.top);
     const slot = try repo.slot(arena, 1);
-    const held = (try lock.tryTake(arena, std.testing.io, slot.lock, .{ .pid = 4242, .worktree = "/w/other", .label = "xcodebuild -scheme App build", .since = 0 })).?;
-    defer held.release(std.testing.io);
+    var other: FreeOnPause = .{ .held = (try lock.tryTake(arena, std.testing.io, slot.lock, .{ .pid = 4242, .worktree = "/w/other", .label = "xcodebuild -scheme App build", .since = 0 })).? };
 
     var heard: Heard = .{};
-    try std.testing.expectEqual(code.slots_busy, b.runOpts(.{ .argv = &.{ "/bin/sh", "-c", "true" }, .cwd = b.top, .watch = heard.watch() }));
+    try std.testing.expectEqual(@as(u8, 0), b.runOpts(.{ .argv = &.{ "/bin/sh", "-c", "true" }, .cwd = b.top, .watch = heard.watch(), .pause = other.pause() }));
+    try std.testing.expectEqual(@as(usize, 1), other.pauses);
     try std.testing.expectEqual(@as(usize, 1), heard.began);
     try std.testing.expectEqual(@as(usize, 1), heard.ended);
     try std.testing.expectEqual(@as(usize, 1), heard.slots);
-    if (contains(b.err.buffered(), "waiting for a build slot")) {
+    if (contains(b.err.buffered(), "waiting")) {
         std.debug.print("pfxrun printed its own waiting lines beside the caller's, so a caller printing events gets a line that is not one: {s}\n", .{b.err.buffered()});
         return error.TestUnexpectedResult;
     }
 }
-
-const ReleaseLater = struct {
-    held: lock.Held,
-    seconds: i64,
-
-    fn go(self: *ReleaseLater) void {
-        std.testing.io.sleep(.fromSeconds(self.seconds), .awake) catch {};
-        self.held.release(std.testing.io);
-    }
-};
 
 test "a build that waited for a slot says how long it waited once it takes one" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -714,24 +744,12 @@ test "a build that waited for a slot says how long it waited once it takes one" 
 
     const repo = try home.repo(arena, b.environ.get("PFXRUN_SLOTS").?, b.top);
     const slot = try repo.slot(arena, 1);
-    var later: ReleaseLater = .{
-        .held = (try lock.tryTake(arena, std.testing.io, slot.lock, .{ .pid = 4242, .worktree = "/w/other", .label = "xcodebuild -scheme App build", .since = 0 })).?,
-        .seconds = 3,
-    };
-    const thread = try std.Thread.spawn(.{}, ReleaseLater.go, .{&later});
+    var other: FreeOnPause = .{ .held = (try lock.tryTake(arena, std.testing.io, slot.lock, .{ .pid = 4242, .worktree = "/w/other", .label = "xcodebuild -scheme App build", .since = 0 })).? };
 
-    const status = b.run(b.top, &.{ "/bin/sh", "-c", "true" });
-    thread.join();
-    try std.testing.expectEqual(@as(u8, 0), status);
-    const err = b.err.buffered();
-    const at = std.mem.indexOf(u8, err, "pfxrun: slot 1: taken after waiting ") orelse {
-        std.debug.print("no line says how long the build waited for its slot:\n{s}\n", .{err});
-        return error.TestUnexpectedResult;
-    };
-    const rest = err[at + "pfxrun: slot 1: taken after waiting ".len ..];
-    const end = std.mem.indexOfScalar(u8, rest, 's') orelse return error.TestUnexpectedResult;
-    const waited = try std.fmt.parseInt(i64, rest[0..end], 10);
-    try std.testing.expect(waited >= 2 and waited <= 10);
+    try std.testing.expectEqual(@as(u8, 0), b.runOpts(.{ .argv = &.{ "/bin/sh", "-c", "true" }, .cwd = b.top, .pause = other.pause() }));
+    try std.testing.expectEqual(@as(usize, 1), other.pauses);
+    try expectInOrder(b.err.buffered(), &.{ "pfxrun: waiting for a build slot:", "pfxrun: slot 1: taken after waiting " });
+    try std.testing.expect(try waitedSeconds(b.err.buffered(), "pfxrun: slot 1: taken after waiting ") >= 0);
 }
 
 test "a build that waited for another build on this Mac says how long it waited once it starts" {
@@ -745,24 +763,12 @@ test "a build that waited for another build on this Mac says how long it waited 
     try b.config("{\"slots\": 1, \"slotJobs\": 1, \"slotWait\": 30}");
 
     const permit = try home.permit(arena, b.environ.get("PFXRUN_SLOTS").?, 1);
-    var later: ReleaseLater = .{
-        .held = (try lock.tryTake(arena, std.testing.io, permit, .{ .pid = 4242, .worktree = "/w/other", .label = "xcodebuild -scheme App build", .since = 0 })).?,
-        .seconds = 3,
-    };
-    const thread = try std.Thread.spawn(.{}, ReleaseLater.go, .{&later});
+    var other: FreeOnPause = .{ .held = (try lock.tryTake(arena, std.testing.io, permit, .{ .pid = 4242, .worktree = "/w/other", .label = "xcodebuild -scheme App build", .since = 0 })).? };
 
-    const status = b.run(b.top, &.{ "/bin/sh", "-c", "true" });
-    thread.join();
-    try std.testing.expectEqual(@as(u8, 0), status);
-    const err = b.err.buffered();
-    const at = std.mem.indexOf(u8, err, "pfxrun: started after waiting ") orelse {
-        std.debug.print("no line says how long the build waited for another build:\n{s}\n", .{err});
-        return error.TestUnexpectedResult;
-    };
-    const rest = err[at + "pfxrun: started after waiting ".len ..];
-    const end = std.mem.indexOfScalar(u8, rest, 's') orelse return error.TestUnexpectedResult;
-    const waited = try std.fmt.parseInt(i64, rest[0..end], 10);
-    try std.testing.expect(waited >= 2 and waited <= 10);
+    try std.testing.expectEqual(@as(u8, 0), b.runOpts(.{ .argv = &.{ "/bin/sh", "-c", "true" }, .cwd = b.top, .pause = other.pause() }));
+    try std.testing.expectEqual(@as(usize, 1), other.pauses);
+    try expectInOrder(b.err.buffered(), &.{ "pfxrun: 1 builds already run on this Mac; waiting for one to finish", "pfxrun: started after waiting " });
+    try std.testing.expect(try waitedSeconds(b.err.buffered(), "pfxrun: started after waiting ") >= 0);
 }
 
 test "a build that took a free slot at once prints no waiting line" {
