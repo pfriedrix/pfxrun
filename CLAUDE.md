@@ -25,6 +25,8 @@ zig build -Doptimize=ReleaseFast   # what PATH should be serving
 zig build run -- slots             # run without installing
 ```
 
+`zig build test` runs the tests through `src/test_runner.zig`, which times every test and ends with the ten slowest, locally and in CI; it fails the step on a failed test, a leak or a logged error, as Zig's default runner does.
+
 `zig build test` compiles every module but never links the executable, so it cannot tell
 you that `pfxrun` still builds — run `zig build` too. That is exactly what
 `.github/workflows/ci.yml` does on every PR into `master`, on a pinned `macos-15` runner

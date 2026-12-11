@@ -36,7 +36,10 @@ pub fn build(b: *std.Build) void {
     });
     test_mod.addOptions("build_options", options);
 
-    const unit_tests = b.addTest(.{ .root_module = test_mod });
+    const unit_tests = b.addTest(.{
+        .root_module = test_mod,
+        .test_runner = .{ .path = b.path("src/test_runner.zig"), .mode = .simple },
+    });
     const run_tests = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
