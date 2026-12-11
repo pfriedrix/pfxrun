@@ -1371,7 +1371,9 @@ const fx = struct {
     const defaults_call = "xcrun simctl spawn " ++ udid ++ " defaults ";
     const launch_call = "xcrun simctl launch " ++ udid ++ " " ++ bundle;
     const installed_asked = "xcrun simctl get_app_container " ++ udid ++ " " ++ bundle;
-    const fast: Timing = .{ .install_ms = 2_000, .defaults_ms = 2_000, .launch_ms = 2_000, .storekit_ms = 2_000, .pause_ms = 1 };
+    const timing: Timing = .{ .install_ms = 2_000, .defaults_ms = 2_000, .launch_ms = 2_000, .storekit_ms = 2_000, .pause_ms = 500 };
+    const pause_cap = 1_000;
+    const storekit_drop_pauses = 3;
 
     fn device(comptime id: []const u8, comptime label: []const u8, comptime state: []const u8) []const u8 {
         return "{\"udid\":\"" ++ id ++ "\",\"name\":\"" ++ label ++ "\",\"state\":\"" ++ state ++ "\",\"isAvailable\":true,\"deviceTypeIdentifier\":\"" ++ device_type ++ "\"}";
@@ -1417,7 +1419,6 @@ const Knobs = struct {
     services_persist: bool = true,
     delete_fails: bool = false,
     clone_fails: bool = false,
-    park_install: bool = false,
     build_fails: bool = false,
     branches: Refs = .listed,
     destination: ?[]const u8 = null,
@@ -1507,11 +1508,27 @@ fn bump(arena: Allocator, path: []const u8) Allocator.Error!u32 {
     return n;
 }
 
-fn dropLater(folder: []const u8, marker: []const u8) void {
-    fx.io.sleep(.fromMilliseconds(30), .awake) catch {};
-    removeTree(folder);
-    remove(marker);
-}
+const Entry = struct {
+    path: []const u8,
+    data: []const u8 = "",
+    link: ?[]const u8 = null,
+};
+
+const Archive = struct {
+    path: []const u8,
+    entries: []const Entry,
+};
+
+const acme_app = [_]Entry{
+    .{ .path = "Acme.app/Info.plist", .data = fx.bundle },
+    .{ .path = "Acme.app/Products.storekit", .data = fx.bundle_products },
+    .{ .path = "Acme.app/Frameworks/Kit.framework/Versions/A/Kit", .data = "kit" },
+    .{ .path = "Acme.app/Frameworks/Kit.framework/Versions/Current", .link = "A" },
+    .{ .path = "Acme.app/Frameworks/Kit.framework/Kit", .link = "Versions/Current/Kit" },
+};
+const aux_app = [_]Entry{.{ .path = "Aux.app/Info.plist", .data = "com.example.other" }};
+const acme_and_aux = acme_app ++ aux_app;
+const acme_without_storekit = [_]Entry{acme_app[0]} ++ aux_app;
 
 const Fake = struct {
     arena_state: std.heap.ArenaAllocator,
@@ -1524,15 +1541,19 @@ const Fake = struct {
     checkout: []const u8,
     out: []const u8,
     err: []const u8,
-    mutex: Io.Mutex,
     shared_state: std.heap.ArenaAllocator,
     log: std.ArrayList([]const u8),
-    droppers: std.ArrayList(std.Thread),
     worktrees: std.ArrayList(Worktree),
     branches: std.ArrayList([]const u8),
+    archives: std.ArrayList(Archive),
     built: ?Built,
-    real_tar: bool,
     gh_denied: bool,
+    ms: i64,
+    pauses: u32,
+    storekit_drop: ?u32,
+    runaway: bool,
+    install_probe: ?[]const u8,
+    held_at_install: ?bool,
 
     fn init(self: *Fake, knobs: Knobs) !void {
         self.arena_state = .init(std.testing.allocator);
@@ -1544,14 +1565,18 @@ const Fake = struct {
         self.knobs = knobs;
         self.out = "";
         self.err = "";
-        self.mutex = .init;
         self.log = .empty;
-        self.droppers = .empty;
         self.worktrees = .empty;
         self.branches = .empty;
+        self.archives = .empty;
         self.built = null;
-        self.real_tar = false;
         self.gh_denied = false;
+        self.ms = 0;
+        self.pauses = 0;
+        self.storekit_drop = null;
+        self.runaway = false;
+        self.install_probe = null;
+        self.held_at_install = null;
         self.environ = .init(a);
         try self.environ.put("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
         try self.environ.put("HOME", try self.path("home"));
@@ -1577,7 +1602,6 @@ const Fake = struct {
     }
 
     fn deinit(self: *Fake) void {
-        for (self.droppers.items) |thread| thread.join();
         self.tmp.cleanup();
         self.shared_state.deinit();
         self.arena_state.deinit();
@@ -1673,45 +1697,72 @@ const Fake = struct {
         return root;
     }
 
-    fn shell(self: *Fake, command: []const u8) !void {
-        const result = try std.process.run(self.arena, fx.io, .{ .argv = &.{ "/bin/sh", "-c", command } });
-        if (!result.term.success()) {
-            std.debug.print("the test could not set itself up with `{s}`:\n{s}\n", .{ command, result.stderr });
+    fn archive(self: *Fake, name: []const u8, entries: []const Entry) ![]const u8 {
+        try self.write(name, try self.line("an archive of {d} entries", .{entries.len}));
+        const out = try self.path(name);
+        try self.holds(out, entries);
+        return out;
+    }
+
+    fn holds(self: *Fake, archive_path: []const u8, entries: []const Entry) !void {
+        const a = self.shared_state.allocator();
+        for (self.archives.items) |*known| {
+            if (eql(known.path, archive_path)) {
+                known.entries = entries;
+                return;
+            }
+        }
+        try self.archives.append(a, .{ .path = try a.dupe(u8, archive_path), .entries = entries });
+    }
+
+    fn modified(self: *Fake, name: []const u8, seconds: i64) !void {
+        try self.tmp.dir.setTimestamps(fx.io, name, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, seconds) * std.time.ns_per_s } } });
+    }
+
+    fn clock(self: *Fake) Clock {
+        return .{ .context = self, .now = clockNow, .pause = clockPause };
+    }
+
+    fn clockNow(context: *anyopaque) i64 {
+        const self: *Fake = @ptrCast(@alignCast(context));
+        return self.ms;
+    }
+
+    fn clockPause(context: *anyopaque, ms: i64) void {
+        const self: *Fake = @ptrCast(@alignCast(context));
+        self.pauses += 1;
+        self.ms += ms;
+        if (self.pauses >= fx.pause_cap) {
+            if (self.pauses >= 2 * fx.pause_cap) std.debug.panic("sim paused {d} times and still waits, though the simulator gave it everything it waits for", .{self.pauses});
+            self.runaway = true;
+            self.dropStoreKit();
+        }
+        if (self.storekit_drop) |due| {
+            if (self.pauses >= due) self.dropStoreKit();
+        }
+    }
+
+    fn dropStoreKit(self: *Fake) void {
+        self.storekit_drop = null;
+        const folder = std.fs.path.dirname(self.at(self.arena, fx.storekit_config) catch return).?;
+        removeTree(folder);
+    }
+
+    fn expectCalm(self: *Fake) !void {
+        if (self.runaway) {
+            std.debug.print("sim paused {d} times, so with a real clock this wait would never end\n", .{self.pauses});
             return error.TestUnexpectedResult;
         }
-    }
-
-    fn realTar(self: *Fake) !void {
-        self.real_tar = true;
-    }
-
-    fn archive(self: *Fake, name: []const u8, with_acme: bool) ![]const u8 {
-        try self.tmp.dir.deleteTree(fx.io, "bundle");
-        if (with_acme) {
-            try self.write("bundle/Acme.app/Info.plist", fx.bundle);
-            try self.write("bundle/Acme.app/Products.storekit", fx.bundle_products);
-            try self.write("bundle/Acme.app/Frameworks/Kit.framework/Versions/A/Kit", "kit");
-            try self.tmp.dir.symLink(fx.io, "A", "bundle/Acme.app/Frameworks/Kit.framework/Versions/Current", .{});
-            try self.tmp.dir.symLink(fx.io, "Versions/Current/Kit", "bundle/Acme.app/Frameworks/Kit.framework/Kit", .{});
-        }
-        try self.write("bundle/Aux.app/Info.plist", "com.example.other");
-        const bundle = try self.path("bundle");
-        const out = try self.path(name);
-        if (std.mem.endsWith(u8, name, ".zip")) {
-            try self.shell(try self.line("rm -f '{s}' && ditto -c -k '{s}' '{s}'", .{ out, bundle, out }));
-        } else {
-            try self.shell(try self.line("cd '{s}' && /usr/bin/tar -czf '{s}' *.app", .{ bundle, out }));
-        }
-        return out;
     }
 
     fn opts(self: *Fake) !Opts {
         return .{
             .config = self.config_path,
-            .timing = fx.fast,
+            .timing = fx.timing,
             .launchd_dir = try self.path("vartmp"),
             .runner = .{ .context = self, .run = answer },
             .builder = .{ .context = self, .build = build },
+            .clock = self.clock(),
         };
     }
 
@@ -1723,17 +1774,22 @@ const Fake = struct {
     }
 
     fn sim(self: *Fake, o: Opts) u8 {
-        var out: Io.Writer.Allocating = .init(self.arena);
         var err: Io.Writer.Allocating = .init(self.arena);
+        const status = self.simInto(o, &err.writer);
+        self.err = err.written();
+        return status;
+    }
+
+    fn simInto(self: *Fake, o: Opts, err: *Io.Writer) u8 {
+        var out: Io.Writer.Allocating = .init(self.arena);
         const app: app_mod.App = .{
             .gpa = self.arena,
             .io = fx.io,
             .environ = &self.environ,
-            .ui = .{ .io = fx.io, .out = &out.writer, .err = &err.writer },
+            .ui = .{ .io = fx.io, .out = &out.writer, .err = err },
         };
         const status = run(app, o);
         self.out = out.written();
-        self.err = err.written();
         return status;
     }
 
@@ -1741,6 +1797,7 @@ const Fake = struct {
         var json_opts = o;
         json_opts.json = true;
         const status = self.sim(json_opts);
+        try self.expectCalm();
         if (status != 0) {
             std.debug.print("pfxrun sim exited {d}, so a caller gets no simulator to drive:\n{s}\n{s}\n", .{ status, self.out, self.err });
             return error.TestUnexpectedResult;
@@ -1753,6 +1810,7 @@ const Fake = struct {
         var json_opts = o;
         json_opts.json = true;
         const got = self.sim(json_opts);
+        try self.expectCalm();
         if (got != status) {
             std.debug.print("pfxrun sim exited {d}, not {d}, so a caller cannot tell this failure from another:\n{s}\n{s}\n", .{ got, status, self.out, self.err });
             return error.TestUnexpectedResult;
@@ -1764,8 +1822,6 @@ const Fake = struct {
     }
 
     fn calls(self: *Fake) ![]const []const u8 {
-        self.mutex.lockUncancelable(fx.io);
-        defer self.mutex.unlock(fx.io);
         var out: std.ArrayList([]const u8) = .empty;
         for (self.log.items) |entry| try out.append(self.arena, try self.arena.dupe(u8, entry));
         return out.items;
@@ -1779,9 +1835,9 @@ const Fake = struct {
     }
 
     fn reset(self: *Fake) !void {
-        self.mutex.lockUncancelable(fx.io);
         self.log.clearRetainingCapacity();
-        self.mutex.unlock(fx.io);
+        self.pauses = 0;
+        self.ms = 0;
         try self.write("imported/count", "0");
     }
 
@@ -1822,8 +1878,6 @@ const Fake = struct {
 
     fn answer(context: *anyopaque, arena: Allocator, tool: Tool, args: []const []const u8, environ: *const std.process.Environ.Map) Allocator.Error!Ran {
         const self: *Fake = @ptrCast(@alignCast(context));
-        self.mutex.lockUncancelable(fx.io);
-        defer self.mutex.unlock(fx.io);
         return switch (tool) {
             .xcrun => self.xcrun(arena, args, environ),
             .sqlite3 => self.sqlite3(arena, args),
@@ -1832,14 +1886,6 @@ const Fake = struct {
             .plutil => plutil(arena, args),
             .git => self.git(arena, args),
         };
-    }
-
-    fn unlocked(self: *Fake) void {
-        self.mutex.unlock(fx.io);
-    }
-
-    fn relocked(self: *Fake) void {
-        self.mutex.lockUncancelable(fx.io);
     }
 
     fn xcrun(self: *Fake, arena: Allocator, args: []const []const u8, environ: *const std.process.Environ.Map) Allocator.Error!Ran {
@@ -1875,28 +1921,11 @@ const Fake = struct {
             return answered("");
         }
         if (eql(verb, "install")) {
-            if (k.park_install) {
-                put(try self.at(arena, "parked-install"), "");
-                const go = try self.at(arena, "go-install");
-                self.unlocked();
-                defer self.relocked();
-                var i: usize = 0;
-                while (!present(go) and i < 1000) : (i += 1) fx.io.sleep(.fromMilliseconds(10), .awake) catch {};
-            }
+            if (self.install_probe) |lock| self.held_at_install = lockHeld(lock) catch false;
             return answered("");
         }
         if (eql(verb, "uninstall")) {
-            if (k.storekit_dropped) {
-                const a = self.shared_state.allocator();
-                const marker = try self.at(a, "storekit-dropping");
-                const folder = std.fs.path.dirname(try self.at(a, fx.storekit_config)).?;
-                put(marker, "");
-                const thread = std.Thread.spawn(.{}, dropLater, .{ folder, marker }) catch {
-                    dropLater(folder, marker);
-                    return answered("");
-                };
-                try self.droppers.append(a, thread);
-            }
+            if (k.storekit_dropped) self.storekit_drop = self.pauses + fx.storekit_drop_pauses;
             return answered("");
         }
         if (eql(verb, "get_app_container")) {
@@ -1904,7 +1933,7 @@ const Fake = struct {
             return switch (k.container) {
                 .found => answered(""),
                 .other_error => refusedWith(container_other_error),
-                .missing => |times| if (try bump(arena, try self.at(arena, "containers")) <= times) refusedWith(container_missing) else answered(""),
+                .missing => |times| if (try bump(arena, try self.at(arena, "containers")) <= times and !self.runaway) refusedWith(container_missing) else answered(""),
             };
         }
         if (eql(verb, "launch")) return self.launch(arena, environ);
@@ -1918,13 +1947,8 @@ const Fake = struct {
             environ.get("SIMCTL_CHILD_ACME_MODE") orelse "unset",
             environ.get("PATH") orelse "unset",
         }));
-        if (try bump(arena, try self.at(arena, "launches")) <= self.knobs.launch_failures) return refusedWith(launch_refused);
-        const dropping = try self.at(arena, "storekit-dropping");
-        {
-            self.unlocked();
-            defer self.relocked();
-            while (present(dropping)) fx.io.sleep(.fromMilliseconds(10), .awake) catch {};
-        }
+        if (try bump(arena, try self.at(arena, "launches")) <= self.knobs.launch_failures and !self.runaway) return refusedWith(launch_refused);
+        if (self.storekit_drop != null) self.dropStoreKit();
         const seen = try self.at(arena, "storekit-at-launch");
         const before = slurp(arena, seen) orelse "";
         const now: []const u8 = if (present(try self.at(arena, fx.storekit_config))) "held\n" else "absent\n";
@@ -2012,7 +2036,7 @@ const Fake = struct {
                 const key = rest[0..close];
                 if (key.len == 0) continue;
                 const sticks = try self.at(arena, try std.fmt.allocPrint(arena, "sticks/{s}", .{key}));
-                if (try bump(arena, sticks) >= self.knobs.preferences_stick_on) {
+                if (try bump(arena, sticks) >= self.knobs.preferences_stick_on or self.runaway) {
                     put(try self.at(arena, try std.fmt.allocPrint(arena, "prefs/{s}", .{key})), rest[close + "</key>".len ..]);
                 }
             }
@@ -2060,28 +2084,35 @@ const Fake = struct {
         try self.record("gh", args);
         const verb = try std.fmt.allocPrint(arena, "{s} {s}", .{ arg(args, 0), arg(args, 1) });
         if (eql(verb, "release view")) return answered(slurp(arena, try self.at(arena, "release.json")) orelse "");
-        if (eql(verb, "release download")) put(try std.fs.path.join(arena, &.{ arg(args, 8), arg(args, 6) }), "");
+        if (eql(verb, "release download")) {
+            const file = try std.fs.path.join(arena, &.{ arg(args, 8), arg(args, 6) });
+            put(file, "the release's archive");
+            try self.holds(file, if (self.knobs.bundle_storekit) &acme_and_aux else &acme_without_storekit);
+        }
         return answered("");
     }
 
     fn tar(self: *Fake, arena: Allocator, args: []const []const u8) Allocator.Error!Ran {
         try self.record("tar", args);
-        if (self.real_tar) {
-            const argv = try arena.alloc([]const u8, args.len + 1);
-            argv[0] = "/usr/bin/tar";
-            @memcpy(argv[1..], args);
-            const result = std.process.run(arena, fx.io, .{ .argv = argv }) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return refusedWith("tar could not be started"),
-            };
-            return .{ .ok = result.term.success(), .out = result.stdout, .err = result.stderr };
+        if (args.len != 4 or !eql(args[0], "-xzf") or !eql(args[2], "-C")) {
+            return refusedWith(try std.fmt.allocPrint(arena, "tar: the fake answers only tar -xzf <archive> -C <folder>, not {s}\n", .{try std.mem.join(arena, " ", args)}));
         }
-        const archive_path = arg(args, 1);
-        if (!present(archive_path)) return refusedWith(try std.fmt.allocPrint(arena, "tar: {s}: Cannot open: No such file or directory\n", .{archive_path}));
-        const into = arg(args, 3);
-        put(try std.fs.path.join(arena, &.{ into, "Acme.app", "Info.plist" }), fx.bundle);
-        put(try std.fs.path.join(arena, &.{ into, "Aux.app", "Info.plist" }), "com.example.other");
-        if (self.knobs.bundle_storekit) put(try std.fs.path.join(arena, &.{ into, "Acme.app", "Products.storekit" }), fx.bundle_products);
+        const archive_path = args[1];
+        const into = args[3];
+        if (!present(archive_path)) return refusedWith(try std.fmt.allocPrint(arena, "tar: Error opening archive: Failed to open '{s}'\n", .{archive_path}));
+        if (!isDir(into)) return refusedWith(try std.fmt.allocPrint(arena, "tar: could not chdir to '{s}'\n", .{into}));
+        const entries = for (self.archives.items) |known| {
+            if (eql(known.path, archive_path)) break known.entries;
+        } else return refusedWith("tar: Error opening archive: Unrecognized archive format\n");
+        for (entries) |entry| {
+            const target = try std.fs.path.join(arena, &.{ into, entry.path });
+            if (entry.link) |link| {
+                Io.Dir.cwd().createDirPath(fx.io, std.fs.path.dirname(target).?) catch {};
+                Io.Dir.cwd().symLink(fx.io, link, target, .{}) catch return refusedWith("tar: the fake could not write a symlink\n");
+            } else {
+                put(target, entry.data);
+            }
+        }
         return answered("");
     }
 
@@ -2129,8 +2160,6 @@ const Fake = struct {
         const self: *Fake = @ptrCast(@alignCast(context));
         const arena = app.gpa;
         {
-            self.mutex.lockUncancelable(fx.io);
-            defer self.mutex.unlock(fx.io);
             self.record("xcodebuild", o.argv[1..]) catch return 1;
             const a = self.shared_state.allocator();
             self.built = .{ .cwd = a.dupe(u8, o.cwd orelse "") catch return 1, .products = a.dupe(u8, o.products orelse "") catch return 1 };
@@ -2518,7 +2547,22 @@ test "an app that is not registered yet right after install is asked for again u
     try std.testing.expectEqualStrings(fx.installed_asked, calls[install + 1]);
     try std.testing.expectEqualStrings(fx.installed_asked, calls[install + 2]);
     try std.testing.expectEqualStrings(fx.installed_asked ++ " data", calls[install + 3]);
+    try std.testing.expectEqual(@as(u32, 1), fake.pauses);
     try std.testing.expect(field(result, "fresh").bool);
+}
+
+test "an app that is never registered after its install is asked for at every pause until the install limit and then stops sim, naming the limit" {
+    var fake: Fake = undefined;
+    try fake.init(.{ .devices_json = fx.own_simulator, .container = .{ .missing = 1_000_000 } });
+    defer fake.deinit();
+    const message = try fake.refused(try fake.opts(), code.install_failed, "install_failed");
+    try expectMentions(message, &.{ "was not registered on " ++ fx.udid ++ " within 2s of its install", "code=2" });
+    const calls = try fake.calls();
+    const install = position(calls, "xcrun simctl install", 0).?;
+    try std.testing.expectEqual(@as(usize, 5), count(calls[install..], fx.installed_asked));
+    try std.testing.expectEqual(@as(u32, 4), fake.pauses);
+    try std.testing.expectEqual(@as(i64, 2_000), fake.ms);
+    try std.testing.expectEqual(@as(usize, 0), count(calls, "xcrun simctl launch"));
 }
 
 test "an app already on a simulator sim found is not fresh, and the same run with --fresh uninstalls it first and is" {
@@ -2546,6 +2590,17 @@ test "a launch that fails with No such process right after a boot is retried unt
     defer fake.deinit();
     _ = try fake.launched(try fake.opts());
     try std.testing.expectEqual(@as(usize, 3), count(try fake.calls(), fx.launch_call));
+    try std.testing.expectEqual(@as(u32, 2), fake.pauses);
+}
+
+test "a launch that keeps failing is tried at every pause until the launch limit, then stops sim with simctl's last message and the limit" {
+    var fake: Fake = undefined;
+    try fake.init(.{ .devices_json = fx.own_simulator, .launch_failures = 1_000_000 });
+    defer fake.deinit();
+    const message = try fake.refused(try fake.opts(), code.launch_failed, "launch_failed");
+    try expectMentions(message, &.{ "did not launch " ++ fx.bundle ++ " within 2s", "No such process" });
+    try std.testing.expectEqual(@as(usize, 5), count(try fake.calls(), fx.launch_call));
+    try std.testing.expectEqual(@as(u32, 4), fake.pauses);
 }
 
 test "sim launches the app with the simulator platform's frameworks on its framework path, the caller's launch environment and the rest of its environment kept" {
@@ -2599,6 +2654,7 @@ test "preferences that do not read back as written are written again, and each m
     const imported = try fake.imports();
     try std.testing.expectEqual(@as(usize, 2), imported.len);
     try std.testing.expectEqualStrings(imported[0], imported[1]);
+    try std.testing.expectEqual(@as(u32, 1), fake.pauses);
     try expectMentions(fake.err, &.{ "acmeServerPort: wanted 8800, found nothing", "acmeTitle: wanted \"Hi\", found nothing" });
 }
 
@@ -2648,11 +2704,12 @@ test "preferences that never hold stop sim before the launch with every key's wa
     try fake.init(.{ .devices_json = fx.own_simulator, .preferences_stick_on = 1_000_000 });
     defer fake.deinit();
     var o = try fake.opts();
-    o.timing.defaults_ms = 50;
     o.defaults = try fake.defaultsFile("{\"acmeServerPort\": 8800, \"acmeOnboarded\": false}");
     const message = try fake.refused(o, code.defaults_failed, "defaults_failed");
-    try expectMentions(message, &.{ "acmeServerPort: wanted 8800, found nothing", "acmeOnboarded: wanted false, found nothing", "50ms" });
+    try expectMentions(message, &.{ "acmeServerPort: wanted 8800, found nothing", "acmeOnboarded: wanted false, found nothing", "within 2s" });
     try std.testing.expectEqual(@as(usize, 0), count(try fake.calls(), "xcrun simctl launch"));
+    try std.testing.expectEqual(@as(usize, 5), (try fake.imports()).len);
+    try std.testing.expectEqual(@as(u32, 4), fake.pauses);
 }
 
 test "a defaults file with a null inside a value stops sim before any simctl, naming where the null is" {
@@ -3041,6 +3098,7 @@ test "with --fresh, StoreKit drops the configuration with the uninstalled app, a
         try std.testing.expectEqualStrings("held\n", try fake.read("storekit-at-launch"));
         try std.testing.expectEqualStrings(fx.bundle_products, try fake.read(fx.storekit_config));
         try expectAbsent(fake.err, &.{"StoreKit kept"});
+        try std.testing.expectEqual(@as(u32, fx.storekit_drop_pauses), fake.pauses);
     }
 }
 
@@ -3050,10 +3108,11 @@ test "when StoreKit keeps the configuration of the app --fresh uninstalled, sim 
     defer fake.deinit();
     var o = try fake.opts();
     o.fresh = true;
-    o.timing.storekit_ms = 50;
     _ = try fake.launched(o);
     try std.testing.expectEqualStrings(fx.held_products, try fake.read(fx.storekit_config));
-    try expectMentions(fake.err, &.{ "pfxrun: StoreKit kept the test configuration of " ++ fx.bundle, "50ms" });
+    try expectMentions(fake.err, &.{ "pfxrun: StoreKit kept the test configuration of " ++ fx.bundle ++ " for 2s" });
+    try std.testing.expectEqual(@as(u32, 4), fake.pauses);
+    try std.testing.expectEqual(@as(usize, 1), count(try fake.calls(), fx.launch_call));
 }
 
 test "with --fresh and no app on the simulator, sim asks for the app before uninstalling it and, finding none, does not wait for StoreKit" {
@@ -3372,14 +3431,13 @@ test "--app with a .app folder installs that folder where it is, without a downl
     try expectLocal(result, app);
 }
 
-test "--app with a .tar.gz or a .zip unpacks it into pfxrun's cache before the simulator is touched, keeps the bundle's symlinks, and installs the app with the config's bundle id" {
+test "--app with a .tar.gz or a .zip unpacks it with tar -xzf into pfxrun's cache before the simulator is touched, and installs the app with the config's bundle id, symlinks and all, as tar wrote it" {
     for ([_][]const u8{ "Acme.tar.gz", "Acme.zip" }) |name| {
         var fake: Fake = undefined;
         try fake.init(.{ .devices_json = fx.own_simulator });
         defer fake.deinit();
         try fake.write("acme.json", local_config);
-        try fake.realTar();
-        const archive = try fake.archive(name, true);
+        const archive = try fake.archive(name, &acme_and_aux);
         var o = try fake.opts();
         o.app = archive;
         const result = try fake.launched(o);
@@ -3389,14 +3447,17 @@ test "--app with a .tar.gz or a .zip unpacks it into pfxrun's cache before the s
         const calls = try fake.calls();
         try std.testing.expectEqualStrings(try fake.line("tar -xzf {s} -C {s}", .{ archive, unpacked }), calls[0]);
         try std.testing.expectEqual(@as(usize, 1), count(calls, "tar "));
+        try std.testing.expectEqual(@as(usize, 1), count(calls, "xcrun simctl install "));
         try std.testing.expectEqual(@as(usize, 1), count(calls, try fake.line("xcrun simctl install " ++ fx.udid ++ " {s}", .{app})));
         try std.testing.expectEqualStrings(app, field(result, "app").string);
         try expectLocal(result, archive);
         try std.testing.expectEqualStrings("unpack", field(field(result, "steps").array.items[0].object, "step").string);
 
         var buffer: [64]u8 = undefined;
-        const link = try Io.Dir.cwd().readLink(fx.io, try fake.line("{s}/Frameworks/Kit.framework/Versions/Current", .{app}), &buffer);
-        try std.testing.expectEqualStrings("A", buffer[0..link]);
+        const current = try Io.Dir.cwd().readLink(fx.io, try fake.line("{s}/Frameworks/Kit.framework/Versions/Current", .{app}), &buffer);
+        try std.testing.expectEqualStrings("A", buffer[0..current]);
+        const kit = try Io.Dir.cwd().readLink(fx.io, try fake.line("{s}/Frameworks/Kit.framework/Kit", .{app}), &buffer);
+        try std.testing.expectEqualStrings("Versions/Current/Kit", buffer[0..kit]);
         try std.testing.expectEqualStrings("kit", try Io.Dir.cwd().readFileAlloc(fx.io, try fake.line("{s}/Frameworks/Kit.framework/Kit", .{app}), fake.arena, .limited(64)));
         try std.testing.expect(fake.exists(name));
         try std.testing.expect(!fake.exists(fx.cache ++ "/Acme"));
@@ -3408,24 +3469,40 @@ test "--app with an archive that has not changed since the last run installs wha
     try fake.init(.{ .devices_json = fx.own_simulator });
     defer fake.deinit();
     try fake.write("acme.json", local_config);
-    try fake.realTar();
-    const archive = try fake.archive("Acme.zip", true);
+    const archive = try fake.archive("Acme.zip", &acme_and_aux);
+    try fake.modified("Acme.zip", 1_767_225_600);
     const app = try fake.line("{s}/Acme.app", .{try unpackedFolder(fake.arena, try fake.path(fx.cache), archive)});
+    const rebuilt = [_]Entry{ .{ .path = "Acme.app/Info.plist", .data = fx.bundle }, .{ .path = "Acme.app/Build", .data = "2" } } ++ aux_app;
     var o = try fake.opts();
     o.app = archive;
 
-    for ([_]?[]const u8{ null, null, "202601020304", null }, [_]usize{ 1, 0, 1, 0 }) |touched, unpacks| {
-        if (touched) |stamp| try fake.shell(try fake.line("touch -t {s} '{s}'", .{ stamp, archive }));
+    const Run = struct { modified: ?i64, unpacks: usize, build: ?[]const u8 };
+    for ([_]Run{
+        .{ .modified = null, .unpacks = 1, .build = null },
+        .{ .modified = null, .unpacks = 0, .build = null },
+        .{ .modified = 1_767_330_240, .unpacks = 1, .build = "2" },
+        .{ .modified = null, .unpacks = 0, .build = "2" },
+    }) |step| {
+        if (step.modified) |seconds| {
+            try fake.holds(archive, &rebuilt);
+            try fake.modified("Acme.zip", seconds);
+        }
         try fake.reset();
         const result = try fake.launched(o);
         const calls = try fake.calls();
-        if (count(calls, "tar ") != unpacks) {
-            std.debug.print("the archive was unpacked {d} times, not {d}, so a run either installs a stale app or unpacks for nothing:\n", .{ count(calls, "tar "), unpacks });
+        if (count(calls, "tar ") != step.unpacks) {
+            std.debug.print("the archive was unpacked {d} times, not {d}, so a run either installs a stale app or unpacks for nothing:\n", .{ count(calls, "tar "), step.unpacks });
             for (calls) |call| std.debug.print("  {s}\n", .{call});
             return error.TestUnexpectedResult;
         }
         try std.testing.expectEqual(@as(usize, 1), count(calls, try fake.line("xcrun simctl install " ++ fx.udid ++ " {s}", .{app})));
         try std.testing.expectEqualStrings(app, field(result, "app").string);
+        if (step.build) |build| {
+            try std.testing.expectEqualStrings(build, try Io.Dir.cwd().readFileAlloc(fx.io, try fake.line("{s}/Build", .{app}), fake.arena, .limited(64)));
+            try std.testing.expect(!present(try fake.line("{s}/Frameworks", .{app})));
+        } else {
+            try std.testing.expect(present(try fake.line("{s}/Frameworks/Kit.framework/Kit", .{app})));
+        }
     }
 }
 
@@ -3444,11 +3521,10 @@ test "--app naming nothing, something that is no app or archive, an app with ano
     try fake.init(.{ .devices_json = fx.own_simulator });
     defer fake.deinit();
     try fake.write("acme.json", local_config);
-    try fake.realTar();
     try fake.write("notes.txt", "");
     try fake.write("builds/Other.app/Info.plist", "com.example.other");
     try fake.write("broken.zip", "not an archive");
-    const aux = try fake.archive("Aux.tar.gz", false);
+    const aux = try fake.archive("Aux.tar.gz", &aux_app);
     const Case = struct { app: []const u8, says: []const []const u8 };
     for ([_]Case{
         .{ .app = try fake.path("gone/Acme.app"), .says = &.{ "gone/Acme.app", "no such file or folder" } },
@@ -3456,7 +3532,7 @@ test "--app naming nothing, something that is no app or archive, an app with ano
         .{ .app = try fake.path("builds"), .says = &.{".app folder"} },
         .{ .app = try fake.path("builds/Other.app"), .says = &.{ "Other.app", "bundle id " ++ fx.bundle } },
         .{ .app = aux, .says = &.{ "Aux.tar.gz", "holds no app with bundle id " ++ fx.bundle } },
-        .{ .app = try fake.path("broken.zip"), .says = &.{ "tar -xzf", "broken.zip" } },
+        .{ .app = try fake.path("broken.zip"), .says = &.{ "tar -xzf", "broken.zip", "Unrecognized archive format" } },
     }) |case| {
         var o = try fake.opts();
         o.app = case.app;
@@ -3574,69 +3650,52 @@ test "--build with build.configuration builds that configuration and installs th
     try std.testing.expectEqual(@as(usize, 0), mentioning(calls, "Debug"));
 }
 
-const Background = struct {
-    arena_state: std.heap.ArenaAllocator,
-    environ: *const std.process.Environ.Map,
-    opts: Opts,
-    err_path: []const u8,
-    status: ?u8 = null,
-    thread: ?std.Thread = null,
+const Tripwire = struct {
+    writer: Io.Writer,
+    arena: Allocator,
+    text: std.ArrayList(u8) = .empty,
+    needle: []const u8,
+    fake: *Fake,
+    holder: ?Io.File,
+    built_while_held: ?bool = null,
 
-    fn start(self: *Background) !void {
-        self.thread = try std.Thread.spawn(.{}, go, .{self});
+    fn init(arena: Allocator, fake: *Fake, needle: []const u8, holder: Io.File) Tripwire {
+        return .{ .writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} }, .arena = arena, .needle = needle, .fake = fake, .holder = holder };
     }
 
-    fn go(self: *Background) void {
-        const a = self.arena_state.allocator();
-        var out: Io.Writer.Allocating = .init(a);
-        const file = Io.Dir.cwd().createFile(fx.io, self.err_path, .{}) catch return;
-        defer file.close(fx.io);
-        var buffer: [1024]u8 = undefined;
-        var err = file.writerStreaming(fx.io, &buffer);
-        const app: app_mod.App = .{ .gpa = a, .io = fx.io, .environ = self.environ, .ui = .{ .io = fx.io, .out = &out.writer, .err = &err.interface } };
-        self.status = run(app, self.opts);
-        err.interface.flush() catch {};
+    fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const self: *Tripwire = @alignCast(@fieldParentPtr("writer", w));
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |bytes| {
+            self.text.appendSlice(self.arena, bytes) catch return error.WriteFailed;
+            n += bytes.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| self.text.appendSlice(self.arena, last) catch return error.WriteFailed;
+        n += last.len * splat;
+        if (self.holder != null and std.mem.indexOf(u8, self.text.items, self.needle) != null) {
+            self.built_while_held = count(self.fake.log.items, "xcodebuild ") > 0;
+            self.release();
+        }
+        return n;
     }
 
-    fn finish(self: *Background) ?u8 {
-        if (self.thread) |thread| thread.join();
-        self.thread = null;
-        self.arena_state.deinit();
-        return self.status;
+    fn release(self: *Tripwire) void {
+        if (self.holder) |file| file.close(fx.io);
+        self.holder = null;
     }
 };
 
-fn awaitText(path: []const u8, text: []const u8) !void {
-    for (0..1000) |_| {
-        const found = Io.Dir.cwd().readFileAlloc(fx.io, path, std.testing.allocator, .limited(1 << 20)) catch null;
-        if (found) |content| {
-            defer std.testing.allocator.free(content);
-            if (std.mem.indexOf(u8, content, text) != null) return;
-        }
-        fx.io.sleep(.fromMilliseconds(10), .awake) catch {};
-    }
-    std.debug.print("\"{s}\" never appeared in {s}\n", .{ text, path });
-    return error.TestTimedOut;
-}
-
 test "a --build run holds the lock of its build folder until the app it built is installed, so no other run rewrites that app meanwhile, and lets it go after" {
     var fake: Fake = undefined;
-    try fake.init(.{ .devices_json = fx.branch_simulator, .park_install = true });
+    try fake.init(.{ .devices_json = fx.branch_simulator });
     defer fake.deinit();
     try fake.repo(.branch);
     const lock = try productsLock(fake.arena, try fake.path(fx.cache), try fake.path("checkout/DerivedData"));
-    var background: Background = .{ .arena_state = .init(std.heap.page_allocator), .environ = &fake.environ, .opts = try fake.buildOpts(), .err_path = try fake.path("stderr.log") };
-    try background.start();
+    fake.install_probe = lock;
+    _ = try fake.launched(try fake.buildOpts());
 
-    awaitText(try fake.path("parked-install"), "") catch |err| {
-        try fake.write("go-install", "");
-        _ = background.finish();
-        return err;
-    };
-    const held = try lockHeld(lock);
-    try fake.write("go-install", "");
-    try std.testing.expectEqual(@as(?u8, 0), background.finish());
-    if (!held) {
+    if (fake.held_at_install != true) {
         std.debug.print("the build folder was free while its app was being installed, so another run could rebuild it under the install\n", .{});
         return error.TestUnexpectedResult;
     }
@@ -3650,25 +3709,17 @@ test "a --build run that finds another run building or installing from the same 
     try fake.repo(.branch);
     try fake.write(fx.cache ++ "/.keep", "");
     const lock = try productsLock(fake.arena, try fake.path(fx.cache), try fake.path("checkout/DerivedData"));
-    var holder: ?Io.File = try Io.Dir.cwd().createFile(fx.io, lock, .{ .lock = .exclusive });
-    defer if (holder) |file| file.close(fx.io);
+    const holder = try Io.Dir.cwd().createFile(fx.io, lock, .{ .lock = .exclusive });
+    var tripwire: Tripwire = .init(fake.arena, &fake, "{\"event\":\"start\",\"step\":\"wait_products\"", holder);
+    defer tripwire.release();
     var o = try fake.buildOpts();
     o.events = true;
-    const err_path = try fake.path("stderr.log");
-    var background: Background = .{ .arena_state = .init(std.heap.page_allocator), .environ = &fake.environ, .opts = o, .err_path = err_path };
-    try background.start();
+    try std.testing.expectEqual(@as(u8, 0), fake.simInto(o, &tripwire.writer));
 
-    awaitText(err_path, "{\"event\":\"start\",\"step\":\"wait_products\"") catch |err| {
-        holder.?.close(fx.io);
-        holder = null;
-        _ = background.finish();
-        return err;
-    };
-    const built_meanwhile = mentioning(try fake.calls(), "xcodebuild ") > 0;
-    holder.?.close(fx.io);
-    holder = null;
-    try std.testing.expectEqual(@as(?u8, 0), background.finish());
-    try std.testing.expect(!built_meanwhile);
+    if (tripwire.built_while_held != false) {
+        std.debug.print("the run never said it waits for the build folder, or built while another run held it:\n{s}\n", .{tripwire.text.items});
+        return error.TestUnexpectedResult;
+    }
     try std.testing.expectEqual(@as(usize, 1), count(try fake.calls(), "xcodebuild "));
-    try expectInOrder(try fake.read("stderr.log"), &.{ "{\"event\":\"start\",\"step\":\"wait_products\"", "{\"event\":\"done\",\"step\":\"wait_products\"", "{\"event\":\"start\",\"step\":\"build\"" });
+    try expectInOrder(tripwire.text.items, &.{ "{\"event\":\"start\",\"step\":\"wait_products\"", "{\"event\":\"done\",\"step\":\"wait_products\"", "{\"event\":\"start\",\"step\":\"build\"" });
 }

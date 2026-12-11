@@ -133,9 +133,15 @@ Conventions inside a test:
   on, and keeps the simulator's state in files in the test's folder; `Opts.builder` stands in
   for `build`, logs `xcodebuild <args>` as sim hands them over and writes the products. Its git
   is a table of fake checkouts, not a repository. macOS charges ~60 ms for the first exec of a
-  freshly written script, so a script fake per test made these tests a minute long; only the
-  `--app` archive tests still run the real `/usr/bin/tar`. A slot's own mechanics are tested
-  in `commands/build.zig`, not through `sim`.
+  freshly written script, so a script fake per test made these tests a minute long. Its `tar`
+  writes the entries a test declared for that archive (`archive`, `holds`, symlinks included)
+  into the `-C` folder, so the tests assert the call and what sim does with the result, not
+  tar's own reading of a zip. `Opts.clock` gives sim the fake's manual clock: every pause moves
+  it by `pause_ms` and nothing sleeps, so a limit is reached after a known number of pauses
+  (`pauses`), and StoreKit drops an uninstalled app's configuration after
+  `storekit_drop_pauses` of them. A wait that never ends trips a cap on pauses, which fails the
+  test instead of hanging the run. A slot's own mechanics are tested in `commands/build.zig`,
+  not through `sim`.
 - Failure messages carry what a wrong answer costs, not just the mismatch.
 
 Do not "simplify" `build.zig`'s separate `test_mod`: reusing the executable's module makes
