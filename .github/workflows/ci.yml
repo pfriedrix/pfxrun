@@ -37,8 +37,8 @@ jobs:
 
       # Zig is cached unpacked, keyed by its version: unpacking the .tar.xz took
       # ~8 s on every run, restoring the folder takes ~1 s. A miss downloads the
-      # tarball from ziglang.org and checks it against the sha256 its
-      # download index lists for this version before unpacking it.
+      # tarball and checks it against the sha256 ziglang.org's download index
+      # lists for this version before unpacking it.
       # Must match the version in README's Build section. Zig 0.17 removed
       # @cImport and the `**` operator and reworked the build API, so a
       # different minor will not build.
@@ -49,12 +49,24 @@ jobs:
           path: ~/zig/${{ env.ZIG_VERSION }}
           key: zig-${{ env.ZIG_VERSION }}-aarch64-macos
 
+      # ziglang.org serves downloads slowly and asks automation to use its
+      # community mirrors; each is tried in random order, and a file whose
+      # sha256 differs is thrown away, so a mirror cannot hand us another Zig.
       - name: Download Zig
         if: steps.zig.outputs.cache-hit != 'true'
         run: |
-          archive="$RUNNER_TEMP/zig.tar.xz"
-          curl -fsSL "https://ziglang.org/download/$ZIG_VERSION/zig-aarch64-macos-$ZIG_VERSION.tar.xz" -o "$archive"
-          echo "$ZIG_SHA256  $archive" | shasum -a 256 -c -
+          file="zig-aarch64-macos-$ZIG_VERSION.tar.xz"
+          archive="$RUNNER_TEMP/$file"
+          mirrors="$(curl -fsSL --max-time 15 https://ziglang.org/download/community-mirrors.txt | sort -R || true)"
+          for base in $mirrors "https://ziglang.org/download/$ZIG_VERSION"; do
+            if curl -fsSL --connect-timeout 5 --max-time 120 "$base/$file" -o "$archive" \
+              && echo "$ZIG_SHA256  $archive" | shasum -a 256 -c - > /dev/null; then
+              echo "Zig from $base"
+              break
+            fi
+            rm -f "$archive"
+          done
+          test -f "$archive" || { echo "no mirror served $file with sha256 $ZIG_SHA256"; exit 1; }
           mkdir -p "$HOME/zig/$ZIG_VERSION"
           tar -xJf "$archive" -C "$HOME/zig/$ZIG_VERSION" --strip-components 1
 
