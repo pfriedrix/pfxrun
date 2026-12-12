@@ -29,7 +29,7 @@ pub fn run(base: app_mod.App, opts: Opts) !void {
     const mode: refusal.Mode = if (opts.json) .json else .human;
 
     const from = opts.checkout orelse ".";
-    const root = git.toplevel(app.gpa, app.io, from, app.environ) orelse
+    const root = git.of(app, app.environ).toplevel(from) orelse
         return refusal.refuse(app, mode, "not_a_repository", "{s} is not inside a git checkout: run `pfxrun needs` in the worktree, or name it with --checkout.", .{from}, null);
     const file = try needs_mod.path(app.gpa, root);
 
@@ -143,22 +143,24 @@ fn say(app: app_mod.App, action: Action, result: Result) void {
     }
 }
 
+const Fake = @import("../fake_git.zig").Fake;
+
 const Bench = struct {
     arena: std.mem.Allocator,
     io: Io,
     base: []const u8,
     environ: std.process.Environ.Map,
+    fake: Fake,
     out_buf: [16 * 1024]u8 = undefined,
     err_buf: [4 * 1024]u8 = undefined,
     out: Io.Writer = undefined,
     err: Io.Writer = undefined,
 
     fn init(self: *Bench, arena: std.mem.Allocator, io: Io, base: []const u8) !void {
-        self.* = .{ .arena = arena, .io = io, .base = base, .environ = .init(arena) };
+        self.* = .{ .arena = arena, .io = io, .base = base, .environ = .init(arena), .fake = .init(arena, io) };
         try self.environ.put("PATH", "/usr/bin:/bin");
         try self.environ.put("HOME", try self.path("home"));
         try self.environ.put("PFXRUN_SLOTS", try self.path("slots"));
-        try self.environ.put("GIT_CEILING_DIRECTORIES", base);
     }
 
     fn path(self: *Bench, sub: []const u8) ![]const u8 {
@@ -168,13 +170,13 @@ const Bench = struct {
     fn app(self: *Bench) app_mod.App {
         self.out = .fixed(&self.out_buf);
         self.err = .fixed(&self.err_buf);
-        return .{ .gpa = self.arena, .io = self.io, .environ = &self.environ, .ui = .{ .io = self.io, .out = &self.out, .err = &self.err } };
+        return .{ .gpa = self.arena, .io = self.io, .environ = &self.environ, .ui = .{ .io = self.io, .out = &self.out, .err = &self.err }, .git = self.fake.runner() };
     }
 
     fn repo(self: *Bench) ![]const u8 {
         const root = try self.path("app");
         try Io.Dir.cwd().createDirPath(self.io, root);
-        try @import("../slot/sync.zig").runGitForTest(self.arena, self.io, self.base, &.{ "init", "-q", "-b", "main", "app" });
+        try self.fake.repo(root);
         return root;
     }
 

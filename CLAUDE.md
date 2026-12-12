@@ -25,10 +25,12 @@ zig build -Doptimize=ReleaseFast   # what PATH should be serving
 zig build run -- slots             # run without installing
 ```
 
+`zig build test` runs the tests through `src/test_runner.zig`, which times every test and ends with the ten slowest, locally and in CI; it fails the step on a failed test, a leak or a logged error, as Zig's default runner does.
+
 `zig build test` compiles every module but never links the executable, so it cannot tell
 you that `pfxrun` still builds — run `zig build` too. That is exactly what
 `.github/workflows/ci.yml` does on every PR into `master`, on a pinned `macos-15` runner
-with Zig pinned to `0.17.1`. Bumping the Zig version means editing the pin in that workflow
+with Zig pinned to `0.17.1`. Bumping the Zig version means editing the pin in that workflow (`ZIG_VERSION` and its `ZIG_SHA256` from ziglang.org's download index)
 **and** README's Build section — both are commented as having to match.
 
 The version lives once, in `build.zig.zon`: `build.zig` imports it and hands it to the binary
@@ -101,20 +103,45 @@ Conventions inside a test:
 - `std.testing.allocator` for the allocator (leak-checked; free everything, or wrap it in an
   `ArenaAllocator` for the test's duration).
 - `std.testing.io` for the `Io` parameter, `std.testing.tmpDir(.{})` for anything on disk.
-- Shelling out to real `git` inside a `tmpDir` is the accepted style, not a smell — see
-  `slot/sync.zig`'s mirror tests.
+- No test runs the real `git`. Every git call in pfxrun goes through `git.Git`, whose runner
+  comes from `App.git` (null in the CLI, which spawns `git`). Tests pass `Fake` from
+  `src/fake_git.zig`: a model of repositories (main checkout, linked worktrees, branches, a
+  HEAD per worktree, commits as snapshots of files) that answers exactly the commands pfxrun
+  issues, logs each as `git -C <folder> <args>` (`called`, `log`), checks a worktree out on
+  disk on `worktree add` and moves a slot's HEAD on `reset --mixed`. It reads only a plain name
+  or `name/` from `.gitignore`. A command it has no model of is logged as an error, which fails
+  the run: extend the model rather than guessing an answer. Tests assert the commands sent and
+  what pfxrun does with the answers, never git's own behaviour.
 - Never let a test touch real state under `$HOME`. Build a `std.process.Environ.Map` and set
   `HOME` to a temp folder and `PFXRUN_SLOTS` to one inside it, and for `prepare` and `forget`
-  `PFXRUN_DERIVED_DATA` too: without it they read Xcode's real DerivedData root. Git helpers
-  that take `environ` run git with that map, so a test passes `PATH` and, for a folder that
-  must not be a checkout, `GIT_CEILING_DIRECTORIES` (the temp folder sits inside this repo).
+  `PFXRUN_DERIVED_DATA` too: without it they read Xcode's real DerivedData root.
+- No test launches the command or tool pfxrun runs. `exec.launch` starts every one of them (the
+  command in a slot, a direct `xcodebuild`, `forget`'s `xcrun`, the `du` behind `disk.usage`), and
+  its launcher comes from `App.launcher` (null in the CLI, which spawns the process). Tests pass
+  `Fake` from `src/fake_exec.zig`: it records each launch with its argv, folder and environment
+  (`of`, `last`, `log`), and answers by the tool's name: `xcodebuild` writes
+  `App.app/Info.plist` under its `-derivedDataPath` (`build`, `no_products`), `xcrun simctl`
+  answers `list` from `devices` and `delete` by removing `<sims>/<udid>` or refusing, `du -sk`
+  sums the files under each path, and anything else exits with `status` after writing `out` and
+  `err`, with `{cwd}` replaced by the folder it ran in. Output goes through the sink pfxrun gave
+  the launch, so a slot's paths are still mapped back to the worktree's. The process mechanics
+  (exit codes, signals, the folder, the two streams) are tested once, in `exec.zig`, on `/bin/sh`.
+  An `xcrun` or `du` call it has no model of is logged as an error, which fails the run.
 - A command is tested through its `run` with an `App` whose `ui` writes into fixed buffers
-  (`Bench` in `commands/build.zig` and `commands/slots.zig`); a fake `xcodebuild` is a shell
-  script on disk. `sim` is tested the same way through `Fake` in `commands/sim.zig`: every tool
-  it runs is a script in the test's folder (`Opts.tools`) that logs its call to `calls.log`,
-  and a test asserts on that log. Its `--build` tests make a real git checkout and build in a
-  real slot under the test's `PFXRUN_SLOTS`, with a fake `xcodebuild`. `forget`'s `Bench` does
-  the same with one fake `xcrun` that answers from `devices.json` and logs to `xcrun.log`.
+  (`Bench` in `commands/build.zig` and `commands/slots.zig`). `sim` is tested through `Fake` in `commands/sim.zig` without a process:
+  `Opts.runner` answers every tool call in Zig, logs it as `xcrun simctl …`, `git -C …` and so
+  on, and keeps the simulator's state in files in the test's folder; `Opts.builder` stands in
+  for `build`, logs `xcodebuild <args>` as sim hands them over and writes the products. Its git
+  is a table of fake checkouts, not a repository. macOS charges ~60 ms for the first exec of a
+  freshly written script, so a script fake per test made these tests a minute long. Its `tar`
+  writes the entries a test declared for that archive (`archive`, `holds`, symlinks included)
+  into the `-C` folder, so the tests assert the call and what sim does with the result, not
+  tar's own reading of a zip. `Opts.clock` gives sim the fake's manual clock: every pause moves
+  it by `pause_ms` and nothing sleeps, so a limit is reached after a known number of pauses
+  (`pauses`), and StoreKit drops an uninstalled app's configuration after
+  `storekit_drop_pauses` of them. A wait that never ends trips a cap on pauses, which fails the
+  test instead of hanging the run. A slot's own mechanics are tested in `commands/build.zig`,
+  not through `sim`.
 - Failure messages carry what a wrong answer costs, not just the mismatch.
 
 Do not "simplify" `build.zig`'s separate `test_mod`: reusing the executable's module makes

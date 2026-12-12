@@ -1,6 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
-const exec = @import("../exec.zig");
+const git = @import("../git.zig");
 const state_mod = @import("state.zig");
 
 extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
@@ -14,31 +14,7 @@ pub const Result = struct {
     clash: ?[2][]const u8 = null,
 };
 
-pub const Git = struct {
-    gpa: std.mem.Allocator,
-    io: Io,
-    environ: *const std.process.Environ.Map,
-
-    pub fn run(self: Git, cwd: []const u8, args: []const []const u8) ?[]u8 {
-        var argv: std.ArrayList([]const u8) = .empty;
-        argv.append(self.gpa, "git") catch return null;
-        argv.appendSlice(self.gpa, args) catch return null;
-        const out = exec.runWith(self.gpa, self.io, argv.items, cwd, self.environ) catch return null;
-        if (!out.ok()) return null;
-        return out.stdout;
-    }
-
-    pub fn list(self: Git, cwd: []const u8, args: []const []const u8) ?[][]const u8 {
-        const raw = self.run(cwd, args) orelse return null;
-        var out: std.ArrayList([]const u8) = .empty;
-        var it = std.mem.splitScalar(u8, raw, 0);
-        while (it.next()) |path| {
-            if (path.len == 0) continue;
-            out.append(self.gpa, path) catch return null;
-        }
-        return out.toOwnedSlice(self.gpa) catch null;
-    }
-};
+const Git = git.Git;
 
 pub fn listTree(g: Git, top: []const u8) ?[][]const u8 {
     const tracked = g.list(top, &.{ "ls-files", "-z", "-c" }) orelse return null;
@@ -254,26 +230,17 @@ pub fn changedBy(gpa: std.mem.Allocator, io: Io, src: []const u8, files: []const
     return out.toOwnedSlice(gpa);
 }
 
-pub fn runGitForTest(gpa: std.mem.Allocator, io: Io, cwd: []const u8, args: []const []const u8) !void {
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(gpa, &.{ "git", "-c", "user.email=pfxrun@example.com", "-c", "user.name=pfxrun", "-c", "commit.gpgsign=false" });
-    try argv.appendSlice(gpa, args);
-    const out = try exec.run(gpa, io, argv.items, cwd);
-    if (!out.ok()) {
-        std.debug.print("git {s} failed: {s}\n", .{ args[0], exec.message(out) });
-        return error.GitFailed;
-    }
-}
+const Fake = @import("../fake_git.zig").Fake;
 
 const Fixture = struct {
     arena: std.mem.Allocator,
     io: Io,
     top: []const u8,
     src: []const u8,
-    environ: std.process.Environ.Map,
+    fake: Fake,
 
     fn git(self: *Fixture) Git {
-        return .{ .gpa = self.arena, .io = self.io, .environ = &self.environ };
+        return .{ .gpa = self.arena, .io = self.io, .runner = self.fake.runner() };
     }
 
     fn write(self: *Fixture, rel: []const u8, data: []const u8) !void {
@@ -288,26 +255,20 @@ const Fixture = struct {
     }
 
     fn head(self: *Fixture) ![]const u8 {
-        const out = try exec.capture(self.arena, self.io, &.{ "git", "rev-parse", "HEAD" }, self.top);
-        return out;
+        return self.fake.head(self.top);
     }
 };
 
-fn fixture(arena: std.mem.Allocator, io: Io, dir: []const u8) !Fixture {
+fn fixture(f: *Fixture, arena: std.mem.Allocator, io: Io, dir: []const u8) !void {
     const top = try std.fs.path.join(arena, &.{ dir, "repo" });
-    try Io.Dir.cwd().createDirPath(io, top);
-    var f: Fixture = .{ .arena = arena, .io = io, .top = top, .src = try std.fs.path.join(arena, &.{ dir, "slot", "src" }), .environ = .init(arena) };
-    try f.environ.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin");
-    try f.environ.put("HOME", dir);
-    try runGitForTest(arena, io, top, &.{ "init", "-q", "-b", "main" });
+    f.* = .{ .arena = arena, .io = io, .top = top, .src = try std.fs.path.join(arena, &.{ dir, "slot", "src" }), .fake = .init(arena, io) };
+    try f.fake.repo(top);
     try f.write("App/A.swift", "let a = 1\n");
     try f.write("App/B.swift", "let b = 2\n");
     try f.write("README.md", "hi\n");
     try f.write(".gitignore", "build/\n");
-    try runGitForTest(arena, io, top, &.{ "add", "-A" });
-    try runGitForTest(arena, io, top, &.{ "commit", "-q", "-m", "first" });
-    try runGitForTest(arena, io, top, &.{ "worktree", "add", "-q", "-f", "--detach", f.src, "HEAD" });
-    return f;
+    _ = try f.fake.commit(top);
+    try f.fake.worktree(top, f.src, .detach);
 }
 
 test "a second mirror of an unchanged tree rewrites nothing, and a changed file alone gets a new mtime" {
@@ -318,7 +279,8 @@ test "a second mirror of an unchanged tree rewrites nothing, and a changed file 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    var f = try fixture(arena, io, dir);
+    var f: Fixture = undefined;
+    try fixture(&f, arena, io, dir);
 
     const first = try mirror(f.git(), f.top, try f.head(), f.src, .{});
     try std.testing.expectEqual(@as(usize, 0), first.result.changed);
@@ -348,7 +310,8 @@ test "a file deleted in the worktree leaves the slot, and ignored build output i
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    var f = try fixture(arena, io, dir);
+    var f: Fixture = undefined;
+    try fixture(&f, arena, io, dir);
 
     const first = try mirror(f.git(), f.top, try f.head(), f.src, .{});
     const output = try std.fs.path.join(arena, &.{ f.src, "build", "out.o" });
@@ -373,7 +336,8 @@ test "a symlink is mirrored as a link, a file that became a folder is replaced, 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    var f = try fixture(arena, io, dir);
+    var f: Fixture = undefined;
+    try fixture(&f, arena, io, dir);
 
     try Io.Dir.cwd().symLink(io, "App", try std.fs.path.join(arena, &.{ f.top, "Link" }), .{});
     const first = try mirror(f.git(), f.top, try f.head(), f.src, .{});
@@ -398,7 +362,8 @@ test "only the permission bits changing keeps the file's mtime" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    var f = try fixture(arena, io, dir);
+    var f: Fixture = undefined;
+    try fixture(&f, arena, io, dir);
 
     const first = try mirror(f.git(), f.top, try f.head(), f.src, .{});
     const before = f.mtime("App/A.swift");
@@ -428,7 +393,8 @@ test "files the command changed in the slot are found by their stamps" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    var f = try fixture(arena, io, dir);
+    var f: Fixture = undefined;
+    try fixture(&f, arena, io, dir);
 
     const synced = try mirror(f.git(), f.top, try f.head(), f.src, .{});
     try std.testing.expectEqual(@as(usize, 0), (try changedBy(arena, io, f.src, synced.files)).len);
