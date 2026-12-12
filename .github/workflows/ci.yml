@@ -21,23 +21,64 @@ jobs:
   test:
     name: Unit tests
     # macOS only, and not by choice: a slot's files are APFS clones made with
-    # clonefile(2), and the tests drive real git worktrees on that filesystem.
+    # clonefile(2), and the tests make them on that filesystem.
     # Pinned rather than `macos-latest` so a runner-image rollout cannot turn the
     # merge gate red on its own — bump it deliberately.
     runs-on: macos-15
     timeout-minutes: 20
+    env:
+      ZIG_VERSION: 0.17.1
+      ZIG_SHA256: 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
+      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
+      ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Pinned to a commit: a third-party action guarding merges should not be
-      # able to change under us. v2.2.1.
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+      # Zig is cached unpacked, keyed by its version: unpacking the .tar.xz took
+      # ~8 s on every run, restoring the folder takes ~1 s. A miss downloads the
+      # tarball from ziglang.org and checks it against the sha256 its
+      # download index lists for this version before unpacking it.
+      # Must match the version in README's Build section. Zig 0.17 removed
+      # @cImport and the `**` operator and reworked the build API, so a
+      # different minor will not build.
+      - name: Restore Zig
+        id: zig
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          # Must match the version in README's Build section. Zig 0.17 removed
-          # @cImport and the `**` operator and reworked the build API, so a
-          # different minor will not build.
-          version: 0.17.1
+          path: ~/zig/${{ env.ZIG_VERSION }}
+          key: zig-${{ env.ZIG_VERSION }}-aarch64-macos
+
+      - name: Download Zig
+        if: steps.zig.outputs.cache-hit != 'true'
+        run: |
+          archive="$RUNNER_TEMP/zig.tar.xz"
+          curl -fsSL "https://ziglang.org/download/$ZIG_VERSION/zig-aarch64-macos-$ZIG_VERSION.tar.xz" -o "$archive"
+          echo "$ZIG_SHA256  $archive" | shasum -a 256 -c -
+          mkdir -p "$HOME/zig/$ZIG_VERSION"
+          tar -xJf "$archive" -C "$HOME/zig/$ZIG_VERSION" --strip-components 1
+
+      - name: Keep Zig for the next run
+        if: steps.zig.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/zig/${{ env.ZIG_VERSION }}
+          key: zig-${{ env.ZIG_VERSION }}-aarch64-macos
+
+      - name: Put Zig on PATH
+        run: |
+          echo "$HOME/zig/$ZIG_VERSION" >> "$GITHUB_PATH"
+          "$HOME/zig/$ZIG_VERSION/zig" version | grep -qx "$ZIG_VERSION"
+
+      # The compiled modules of the last master run, so unchanged code is not
+      # compiled again. Every run restores the newest; only a push to master
+      # saves, and a cache over 1 GB is dropped first so it cannot grow for ever.
+      - name: Restore the Zig build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-cache-${{ env.ZIG_VERSION }}-${{ github.sha }}
+          restore-keys: zig-cache-${{ env.ZIG_VERSION }}-
 
       - name: zig build test
         run: zig build test --summary all
@@ -46,6 +87,18 @@ jobs:
       # so this is what proves `pfxrun` itself still builds.
       - name: zig build
         run: zig build
+
+      - name: Keep the Zig build cache
+        if: github.event_name == 'push'
+        run: |
+          if [ "$(du -sm .zig-cache | cut -f1)" -gt 1024 ]; then rm -rf .zig-cache; mkdir .zig-cache; fi
+
+      - name: Save the Zig build cache
+        if: github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-cache-${{ env.ZIG_VERSION }}-${{ github.sha }}
 
       # What install.sh and the Homebrew formula download. `-Dcpu=apple_m1`, not
       # `-Dtarget=aarch64-macos`: a cross target finds no SDK to link libc

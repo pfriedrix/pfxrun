@@ -30,7 +30,7 @@ zig build run -- slots             # run without installing
 `zig build test` compiles every module but never links the executable, so it cannot tell
 you that `pfxrun` still builds — run `zig build` too. That is exactly what
 `.github/workflows/ci.yml` does on every PR into `master`, on a pinned `macos-15` runner
-with Zig pinned to `0.17.1`. Bumping the Zig version means editing the pin in that workflow
+with Zig pinned to `0.17.1`. Bumping the Zig version means editing the pin in that workflow (`ZIG_VERSION` and its `ZIG_SHA256` from ziglang.org's download index)
 **and** README's Build section — both are commented as having to match.
 
 The version lives once, in `build.zig.zon`: `build.zig` imports it and hands it to the binary
