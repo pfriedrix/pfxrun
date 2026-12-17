@@ -268,7 +268,9 @@ Do not "simplify" `build.zig`'s separate `test_mod`: reusing the executable's mo
   `git worktree add`, so `git worktree list` in the repository shows it, and git keeps a record
   of its path. Anything that moves a slot must run `git worktree repair` in the moved checkout,
   because a prune drops a record whose path is gone and every later mirror into that slot then
-  fails with 114.
+  fails with 114. The mirror resets the slot's index only when the `HEAD` file in the slot's git
+  folder (found through `<src>/.git`) names another commit: a reset to the same commit rewrites
+  the whole index for nothing, on every build. The git fake keeps those `HEAD` files as git does.
 - **Lock holder JSON is read from a stack buffer** and must be copied before parsing: the
   parsed strings point into it.
 
