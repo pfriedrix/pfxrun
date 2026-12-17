@@ -20,6 +20,12 @@ pub const Rank = struct {
     }
 };
 
+const Unmeasured = struct {
+    pub fn of(_: Unmeasured, _: []const u8) ?u64 {
+        return 0;
+    }
+};
+
 pub const Seen = struct {
     n: u32,
     state: state_mod.State,
@@ -143,16 +149,20 @@ pub fn take(app: app_mod.App, g: git_mod.Git, want: Want) !Outcome {
             try slots.append(app.gpa, slot);
             try seen.append(app.gpa, .{ .n = n, .state = state_mod.load(app.gpa, app.io, slot.state) });
         }
-        const ranks = try order(app.gpa, want.worktree, seen.items, distance);
-        for (ranks) |rank| {
-            const slot = slots.items[rank.n - 1];
-            if (try lock.tryTake(app.gpa, app.io, slot.lock, want.holder)) |held| {
-                Watch.end(want.watch, told);
-                if (told and want.watch == null) {
-                    app.ui.info("pfxrun: slot {d}: taken after waiting {d}s", .{ slot.n, app_mod.nowSeconds(app.io) - started });
-                    app.ui.flush();
+        const own = try order(app.gpa, want.worktree, seen.items, Unmeasured{});
+        for (0..2) |pass| {
+            const ranks = if (pass == 0) own else try order(app.gpa, want.worktree, seen.items, distance);
+            for (ranks) |rank| {
+                if ((rank.tier == 0) != (pass == 0)) continue;
+                const slot = slots.items[rank.n - 1];
+                if (try lock.tryTake(app.gpa, app.io, slot.lock, want.holder)) |held| {
+                    Watch.end(want.watch, told);
+                    if (told and want.watch == null) {
+                        app.ui.info("pfxrun: slot {d}: taken after waiting {d}s", .{ slot.n, app_mod.nowSeconds(app.io) - started });
+                        app.ui.flush();
+                    }
+                    return .{ .taken = .{ .slot = slot, .held = held, .state = seen.items[rank.n - 1].state } };
                 }
-                return .{ .taken = .{ .slot = slot, .held = held, .state = seen.items[rank.n - 1].state } };
             }
         }
 
@@ -283,4 +293,51 @@ test "a slot's distance is the number of files that differ between its commit an
     try std.testing.expect(fake.called(top, try std.fmt.allocPrint(arena, "diff -z --name-only {s} {s}", .{ old, new })));
     try std.testing.expectEqual(@as(?u64, 0), distance.of(new));
     try std.testing.expectEqual(@as(?u64, null), distance.of("0123456789abcdef0123456789abcdef01234567"));
+}
+
+test "a worktree whose own slot is free takes it without measuring the others, and measures them only when its own is busy" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const top = try std.fs.path.join(arena, &.{ base, "repo" });
+
+    var fake: @import("../fake_git.zig").Fake = .init(arena, io);
+    try fake.repo(top);
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/A.swift", .data = "let a = 1\n" });
+    const head = try fake.commit(top);
+    const repo = try home.repo(arena, try std.fs.path.join(arena, &.{ base, "slots" }), top);
+    for ([_]state_mod.State{
+        .{ .source = "/Users/me/src/other", .head = head, .used_at = 5 },
+        .{ .source = top, .head = head, .used_at = 1 },
+    }, 1..) |st, n| {
+        const slot = try repo.slot(arena, @intCast(n));
+        try Io.Dir.cwd().createDirPath(io, slot.dir);
+        try state_mod.save(arena, io, slot.state, st);
+    }
+
+    var environ: std.process.Environ.Map = .init(arena);
+    var out_buf: [4096]u8 = undefined;
+    var err_buf: [4096]u8 = undefined;
+    var out: Io.Writer = .fixed(&out_buf);
+    var err: Io.Writer = .fixed(&err_buf);
+    const app: app_mod.App = .{ .gpa = arena, .io = io, .environ = &environ, .ui = .{ .io = io, .out = &out, .err = &err }, .git = fake.runner() };
+    const g: git_mod.Git = .{ .gpa = arena, .io = io, .runner = fake.runner() };
+    const want: Want = .{ .repo = repo, .worktree = top, .head = head, .holder = .{ .pid = 1, .worktree = top, .label = "swift build", .since = 0 }, .slots = 3, .wait_seconds = 0 };
+
+    const first = (try take(app, g, want)).taken;
+    defer first.held.release(io);
+    try std.testing.expectEqual(@as(u32, 2), first.slot.n);
+    if (std.mem.indexOf(u8, try fake.log(), "diff") != null) {
+        std.debug.print("the worktree's own free slot was taken only after git measured every other slot, which costs a git process per slot on every build:\n{s}\n", .{try fake.log()});
+        return error.TestUnexpectedResult;
+    }
+
+    const second = (try take(app, g, want)).taken;
+    defer second.held.release(io);
+    try std.testing.expectEqual(@as(u32, 1), second.slot.n);
+    try std.testing.expect(fake.called(top, try std.fmt.allocPrint(arena, "diff -z --name-only {s} {s}", .{ head, head })));
 }

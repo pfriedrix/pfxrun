@@ -17,16 +17,31 @@ pub const Result = struct {
 const Git = git.Git;
 
 pub fn listTree(g: Git, top: []const u8) ?[][]const u8 {
-    const tracked = g.list(top, &.{ "ls-files", "-z", "-c" }) orelse return null;
-    const untracked = g.list(top, &.{ "ls-files", "-z", "-o", "--exclude-standard" }) orelse return null;
+    const listed = g.list(top, &.{ "ls-files", "-z", "-co", "--exclude-standard", "--deduplicate" }) orelse return null;
     var seen: std.StringArrayHashMapUnmanaged(void) = .empty;
-    for ([_][][]const u8{ tracked, untracked }) |group| {
-        for (group) |path| {
-            if (std.mem.endsWith(u8, path, "/")) continue;
-            seen.put(g.gpa, path, {}) catch return null;
-        }
+    for (listed) |path| {
+        if (std.mem.endsWith(u8, path, "/")) continue;
+        seen.put(g.gpa, path, {}) catch return null;
     }
     return seen.keys();
+}
+
+pub fn checkedOut(gpa: std.mem.Allocator, io: Io, src: []const u8) ?[]const u8 {
+    const dot = std.fs.path.join(gpa, &.{ src, ".git" }) catch return null;
+    const marker = Io.Dir.cwd().readFileAlloc(io, dot, gpa, .limited(4096)) catch return headIn(gpa, io, dot);
+    const line = std.mem.trim(u8, marker, " \t\r\n");
+    if (!std.mem.startsWith(u8, line, "gitdir: ")) return null;
+    const dir = line["gitdir: ".len..];
+    const admin = if (std.fs.path.isAbsolute(dir)) dir else std.fs.path.join(gpa, &.{ src, dir }) catch return null;
+    return headIn(gpa, io, admin);
+}
+
+fn headIn(gpa: std.mem.Allocator, io: Io, admin: []const u8) ?[]const u8 {
+    const path = std.fs.path.join(gpa, &.{ admin, "HEAD" }) catch return null;
+    const raw = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4096)) catch return null;
+    const id = std.mem.trim(u8, raw, " \t\r\n");
+    if (id.len == 0 or std.mem.startsWith(u8, id, "ref:")) return null;
+    return id;
 }
 
 pub fn caseClash(gpa: std.mem.Allocator, paths: []const []const u8) !?[2][]const u8 {
@@ -153,7 +168,10 @@ pub fn mirror(
 ) Error!struct { result: Result, files: []state_mod.Entry } {
     const gpa = g.gpa;
     const io = g.io;
-    _ = g.run(src, &.{ "reset", "-q", "--mixed", head }) orelse return Error.SyncFailed;
+    const current = checkedOut(gpa, io, src);
+    if (current == null or !std.mem.eql(u8, current.?, head)) {
+        _ = g.run(src, &.{ "reset", "-q", "--mixed", head }) orelse return Error.SyncFailed;
+    }
     const listed = listTree(g, top) orelse return Error.SyncFailed;
     const in_slot = g.list(src, &.{ "ls-files", "-z", "-co", "--exclude-standard", "--deduplicate" }) orelse
         return Error.SyncFailed;
