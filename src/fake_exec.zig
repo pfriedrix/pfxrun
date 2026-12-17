@@ -19,6 +19,12 @@ pub const Call = struct {
     }
 };
 
+pub const Manifest = struct {
+    dir: []const u8,
+    json: []const u8,
+    status: u8 = 0,
+};
+
 pub const Fake = struct {
     arena: Allocator,
     io: Io,
@@ -31,6 +37,8 @@ pub const Fake = struct {
     devices: []const u8 = "{\"devices\":{}}",
     sims: ?[]const u8 = null,
     refused: std.ArrayList([]const u8) = .empty,
+    manifests: std.ArrayList(Manifest) = .empty,
+    swift_version: []const u8 = "Apple Swift version 6.0 (fake)\n",
 
     pub fn init(arena: Allocator, io: Io) Fake {
         return .{ .arena = arena, .io = io };
@@ -42,6 +50,10 @@ pub const Fake = struct {
 
     pub fn clear(self: *Fake) void {
         self.calls.clearRetainingCapacity();
+    }
+
+    pub fn manifest(self: *Fake, m: Manifest) !void {
+        try self.manifests.append(self.arena, m);
     }
 
     pub fn refuse(self: *Fake, udid: []const u8) !void {
@@ -92,6 +104,7 @@ pub const Fake = struct {
         const tool = call.tool();
         if (std.mem.eql(u8, tool, "xcrun")) return self.xcrun(gpa, l, call.argv[1..]);
         if (std.mem.eql(u8, tool, "du")) return self.du(gpa, l, call.argv[1..]);
+        if (std.mem.eql(u8, tool, "swift")) if (try self.swift(gpa, l, call.argv[1..])) |out| return out;
         const cwd = call.cwd orelse ".";
         if (std.mem.eql(u8, tool, "xcodebuild")) try self.products(cwd, call.argv[1..]);
         return self.done(gpa, l, self.status, try std.mem.replaceOwned(u8, self.arena, self.out, "{cwd}", cwd), try std.mem.replaceOwned(u8, self.arena, self.err, "{cwd}", cwd));
@@ -148,6 +161,23 @@ pub const Fake = struct {
         }
         std.log.err("the fake xcrun has no model of `xcrun {s}`", .{try std.mem.join(self.arena, " ", args)});
         return self.done(gpa, l, 1, "", "");
+    }
+
+    fn swift(self: *Fake, gpa: Allocator, l: exec.Launch, args: []const []const u8) !?exec.Output {
+        if (args.len == 1 and std.mem.eql(u8, args[0], "--version")) return try self.done(gpa, l, 0, self.swift_version, "");
+        const dumps = for (args) |word| {
+            if (std.mem.eql(u8, word, "dump-package")) break true;
+        } else false;
+        if (!dumps) return null;
+        const dir = for (args, 0..) |word, i| {
+            if (std.mem.eql(u8, word, "--package-path") and i + 1 < args.len) break args[i + 1];
+        } else l.cwd orelse ".";
+        for (self.manifests.items) |m| if (std.mem.eql(u8, m.dir, dir)) {
+            if (m.status != 0) return try self.done(gpa, l, m.status, "", "error: Invalid manifest\n");
+            return try self.done(gpa, l, 0, m.json, "");
+        };
+        std.log.err("the fake swift has no manifest for {s}", .{dir});
+        return try self.done(gpa, l, 1, "", "");
     }
 
     fn du(self: *Fake, gpa: Allocator, l: exec.Launch, args: []const []const u8) !exec.Output {
