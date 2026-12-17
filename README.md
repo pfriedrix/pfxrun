@@ -252,6 +252,7 @@ Put [the shim](#pfxrun-xcodebuild-and-the-shim) first on that tool's `PATH`. Its
 
 ```
 pfxrun build [--products <dir>] -- <command>...
+pfxrun test [--package-path <dir>] [--all] [--dry-run] [-- <swift test argument>...]
 pfxrun sim --config <file> [--build | --app <path>] [--fresh] [--instance <label> | --udid <udid>] [--defaults <file>] [--privacy <service>=<answer>]... [--json] [--events]
 pfxrun slots [--size] [--json]
 pfxrun slots remove <n>...|--all [--dry-run|-y] [--json]
@@ -355,6 +356,51 @@ pfxrun's own failures exit at 100 or above, so they never read as a failed test 
 | `115` | the build succeeded but `--products` could not clone its products into the worktree |
 
 `pfxrun slots`, `pfxrun prepare` and `pfxrun forget` exit 0, or 1 with the reason on stderr.
+
+</details>
+
+---
+
+### `pfxrun test`
+
+**Use it when** an agent or a script runs a package's tests again and again while most of them cannot have changed. `pfxrun test` runs `swift test` in a build slot, like `pfxrun build -- swift test`, but only for the test targets that have not passed with their current sources:
+
+```
+$ cd /Users/me/src/app.worktrees/fix-login
+$ pfxrun test --package-path Packages/Features
+pfxrun: test: 2 of 9 test targets of Packages/Features have not passed with these sources: LoginTests, ProfileTests
+pfxrun: test: skipped, passed before: CartTests, ...
+pfxrun: slot 1: synced 1 changed files in 96ms
+...
+pfxrun: test: recorded 2 test targets as passed: LoginTests, ProfileTests
+$ pfxrun test --package-path Packages/Features
+pfxrun: test: all 9 test targets of Packages/Features passed before with these sources; nothing to run.
+```
+
+**What happens**, step by step:
+
+1. **Reads the package graph.** `swift package dump-package` for the package and every local package it reaches through `.package(path:)`. It only reads `Package.swift`, resolves nothing and writes nothing into your worktree; the answer is kept until a manifest changes.
+2. **Gives each test target a digest**: the files git sees (tracked and untracked, not ignored) in the folders of the target and of every local target it reaches, its plugins included; the `Package*.swift` of each package on the way; the package's `Package.resolved`; `swift --version`; and the arguments after `--`. Paths count relative to the worktree, so two worktrees with the same files give the same digest.
+3. **Skips the targets whose digest passed before**, in any worktree of the repository, and runs the rest as `swift test --filter '^(LoginTests|ProfileTests)\.'` in a slot. When every target is due, no filter is added.
+4. **Remembers the digests** of the targets it ran when `swift test` exits 0. A run that fails records nothing: `swift test` does not say which target failed, so all of them stay due.
+
+**Good to know**
+
+- The digests live beside the repository's slots, in `tests/passed/`; `pfxrun slots remove --all` forgets them along with the slots.
+- A test that reads a file outside the folders of its targets (a fixture found through `#filePath` in another folder, a script, a JSON in the package root) is not covered: change that file and the test is still skipped. `--all` runs everything and records what passes.
+- `--filter` and `--skip` are refused: `pfxrun test` picks the targets. For a filter of your own, run `pfxrun build -- swift test --filter …`.
+- `swift test --filter` still builds every test target of the package; the filter saves running the others. So the run that gains most is the one where nothing is due: it ends before anything is built. When the tests themselves take seconds and the build takes the rest, a run with one target due takes about as long as a full one.
+- A target stays due until it passes once with its current sources; there is no per-test granularity, as there is none in `swift test --filter` by target.
+
+<details>
+<summary><b>Exit codes</b></summary>
+
+| Code | Meaning |
+| --- | --- |
+| `swift test`'s | the tests ran; this is `swift test`'s own exit code |
+| `0` | every test target passed before with these sources, or `--dry-run` |
+| `101`-`115` | as for `pfxrun build`: a wrong argument (`--filter` included), no `Package.swift`, no repository, every slot busy |
+| `126` | `manifest_unreadable`: `swift package dump-package` failed for one of the packages |
 
 </details>
 
@@ -1029,11 +1075,13 @@ src/
   main.zig          usage text, argument parsing, dispatch
   app.zig           the context every command takes: allocator, io, environment, ui
   commands/         one file per subcommand: build, forget, needs, prepare,
-                    shim, sim, slots, xcodebuild
+                    shim, sim, slots, test, xcodebuild
   slot/             the build slots: acquire, args, env, home, lock, orphans,
                     output, products, state, sync
   sim/              the simulator run: capabilities, config, defaults, devices,
                     json, names, needs, plist, record, report, services
+  swiftpm/          the test digests: manifest (dump-package's JSON), graph
+                    (a test target's closure), digest, passed (what passed)
   xcode/            a worktree's Xcode state: derived (DerivedData folders),
                     packages (the seed), plist, settings (workspace settings),
                     workspace (finding the project)

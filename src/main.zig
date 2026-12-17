@@ -9,6 +9,7 @@ const prepare_cmd = @import("commands/prepare.zig");
 const shim_cmd = @import("commands/shim.zig");
 const sim_cmd = @import("commands/sim.zig");
 const slots_cmd = @import("commands/slots.zig");
+const test_cmd = @import("commands/test.zig");
 const xcodebuild_cmd = @import("commands/xcodebuild.zig");
 const ui = @import("ui.zig");
 
@@ -33,6 +34,15 @@ const usage =
     \\                           what was there; <dir> is relative to the worktree
     \\                           root and must be ignored by git. Exits 115 when the
     \\                           clone failed
+    \\  test [-- <arg>...]       Run `swift test` in a build slot for the test targets that
+    \\                           have not passed with their current sources: a target's
+    \\                           digest covers its files, those of every local target it
+    \\                           reaches, the manifests, Package.resolved, the Swift
+    \\                           version and the arguments. Exits with swift test's code;
+    \\                           126 when a manifest could not be read
+    \\    --package-path <dir>   the package (default: the current folder)
+    \\    --all                  run every test target, passed or not
+    \\    --dry-run              say which targets would run, and run none
     \\  xcodebuild <arg>...      Run xcodebuild as if it were called directly, but in a
     \\                           warm build slot where it can be: a -derivedDataPath of
     \\                           the caller's own is taken off the call, and once a build
@@ -162,6 +172,12 @@ pub fn main(init: std.process.Init) !void {
     }
     if (args.len > 1 and eq(args[1], "xcodebuild")) {
         const status = xcodebuildCommand(app, args[2..]);
+        app.ui.flush();
+        app.ui.err.flush() catch {};
+        std.process.exit(status);
+    }
+    if (args.len > 1 and eq(args[1], "test")) {
+        const status = testCommand(app, args[2..]);
         app.ui.flush();
         app.ui.err.flush() catch {};
         std.process.exit(status);
@@ -382,6 +398,43 @@ fn buildOpts(args: []const []const u8) BuildArgs {
     return .{ .opts = opts };
 }
 
+fn testCommand(app: app_mod.App, args: []const []const u8) u8 {
+    switch (testOpts(args)) {
+        .opts => |opts| return test_cmd.run(app, opts),
+        .wrong => |message| {
+            app.ui.fail("{s}", .{message});
+            return build_cmd.code.usage;
+        },
+    }
+}
+
+const TestArgs = union(enum) {
+    opts: test_cmd.Opts,
+    wrong: []const u8,
+};
+
+fn testOpts(args: []const []const u8) TestArgs {
+    var opts: test_cmd.Opts = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (eq(arg, "--")) {
+            opts.args = args[i + 1 ..];
+            return .{ .opts = opts };
+        }
+        if (eq(arg, "--all")) {
+            opts.all = true;
+        } else if (eq(arg, "--dry-run")) {
+            opts.dry_run = true;
+        } else if (eq(arg, "--package-path")) {
+            if (i + 1 >= args.len or std.mem.startsWith(u8, args[i + 1], "-")) return .{ .wrong = "--package-path needs a folder: `pfxrun test --package-path <dir>`." };
+            i += 1;
+            opts.package_path = args[i];
+        } else return .{ .wrong = "pfxrun test takes --package-path, --all and --dry-run; put swift test's own arguments after `--`." };
+    }
+    return .{ .opts = opts };
+}
+
 fn simCommand(app: app_mod.App, args: []const []const u8) u8 {
     switch (simOpts(app.gpa, args)) {
         .opts => |opts| return sim_cmd.run(app, opts),
@@ -507,6 +560,21 @@ test "pfxrun build reads --products before the command, and leaves everything af
     try std.testing.expect(buildOpts(&.{"--products"}) == .wrong);
     if (buildOpts(&.{ "-scheme", "App", "build" }) != .wrong) {
         std.debug.print("an xcodebuild flag before -- was read as pfxrun's, so the build would run without its first arguments\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "pfxrun test reads its own flags before --, and hands everything after it to swift test" {
+    const given = testOpts(&.{ "--package-path", "Features", "--dry-run", "--", "--parallel", "--all" });
+    try std.testing.expectEqualStrings("Features", given.opts.package_path);
+    try std.testing.expect(given.opts.dry_run and !given.opts.all);
+    try std.testing.expectEqual(@as(usize, 2), given.opts.args.len);
+    try std.testing.expectEqualStrings("--all", given.opts.args[1]);
+
+    try std.testing.expect(testOpts(&.{"--all"}).opts.all);
+    try std.testing.expect(testOpts(&.{ "--package-path", "--all" }) == .wrong);
+    if (testOpts(&.{"--parallel"}) != .wrong) {
+        std.debug.print("a swift test flag before -- was taken, so it would never reach swift test\n", .{});
         return error.TestUnexpectedResult;
     }
 }
@@ -661,6 +729,7 @@ test {
     _ = @import("commands/shim.zig");
     _ = @import("commands/sim.zig");
     _ = @import("commands/slots.zig");
+    _ = @import("commands/test.zig");
     _ = @import("commands/xcodebuild.zig");
     _ = @import("sim/config.zig");
     _ = @import("sim/defaults.zig");
@@ -683,6 +752,10 @@ test {
     _ = @import("slot/products.zig");
     _ = @import("slot/state.zig");
     _ = @import("slot/sync.zig");
+    _ = @import("swiftpm/digest.zig");
+    _ = @import("swiftpm/graph.zig");
+    _ = @import("swiftpm/manifest.zig");
+    _ = @import("swiftpm/passed.zig");
     _ = @import("xcode/derived.zig");
     _ = @import("xcode/packages.zig");
     _ = @import("xcode/plist.zig");
