@@ -5,12 +5,20 @@ pub const Stored = struct {
     slots: ?u32 = null,
     slotJobs: ?u32 = null,
     slotWait: ?u32 = null,
+    slotsSize: ?f64 = null,
 };
 
 pub const Config = struct {
     slots: u32,
     slotJobs: u32,
     slotWait: u32,
+    slotsSize: f64,
+
+    pub fn sizeLimit(self: Config) ?u64 {
+        if (!(self.slotsSize > 0)) return null;
+        const max_gb: f64 = @floatFromInt(std.math.maxInt(u64) >> 30);
+        return @intFromFloat(@min(self.slotsSize, max_gb) * (1 << 30));
+    }
 };
 
 pub const slot_limits = struct {
@@ -18,7 +26,7 @@ pub const slot_limits = struct {
     pub const jobs: [2]u32 = .{ 1, 32 };
 };
 
-pub const defaults: Config = .{ .slots = 3, .slotJobs = 3, .slotWait = 1800 };
+pub const defaults: Config = .{ .slots = 3, .slotJobs = 3, .slotWait = 1800, .slotsSize = 60 };
 
 pub fn path(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map) ![]u8 {
     const home = environ.get("HOME") orelse return error.NoHomeDirectory;
@@ -58,6 +66,7 @@ pub fn resolve(stored: Stored) Config {
         .slots = std.math.clamp(stored.slots orelse defaults.slots, slot_limits.slots[0], slot_limits.slots[1]),
         .slotJobs = std.math.clamp(stored.slotJobs orelse defaults.slotJobs, slot_limits.jobs[0], slot_limits.jobs[1]),
         .slotWait = stored.slotWait orelse defaults.slotWait,
+        .slotsSize = stored.slotsSize orelse defaults.slotsSize,
     };
 }
 
@@ -74,6 +83,30 @@ test "with no config file every slot setting takes its default" {
     try std.testing.expectEqual(@as(u32, 3), cfg.slots);
     try std.testing.expectEqual(@as(u32, 3), cfg.slotJobs);
     try std.testing.expectEqual(@as(u32, 1800), cfg.slotWait);
+    try std.testing.expectEqual(@as(?u64, 60 << 30), cfg.sizeLimit());
+}
+
+test "slotsSize caps a repository's slots in gigabytes, a fraction included, and 0 or less turns the cap off" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var environ: std.process.Environ.Map = .init(arena);
+    try environ.put("HOME", try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+    try tmp.dir.createDirPath(std.testing.io, ".config/pfxrun");
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".config/pfxrun/config.json", .data = "{\"slotsSize\": 40}" });
+    try std.testing.expectEqual(@as(?u64, 40 << 30), (try load(arena, std.testing.io, &environ)).sizeLimit());
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".config/pfxrun/config.json", .data = "{\"slotsSize\": 0.5}" });
+    try std.testing.expectEqual(@as(?u64, 512 << 20), (try load(arena, std.testing.io, &environ)).sizeLimit());
+    for ([_][]const u8{ "{\"slotsSize\": 0}", "{\"slotsSize\": -3}" }) |body| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".config/pfxrun/config.json", .data = body });
+        if ((try load(arena, std.testing.io, &environ)).sizeLimit()) |limit| {
+            std.debug.print("{s} left a cap of {d} bytes, so pfxrun keeps removing slots the person asked it to keep\n", .{ body, limit });
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "the config file sets the slot settings, and a count past what a Mac can run is clamped" {

@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const app_mod = @import("../app.zig");
+const config = @import("../config.zig");
 const disk = @import("../disk.zig");
 const git = @import("../git.zig");
 const refusal = @import("../refusal.zig");
@@ -9,10 +10,12 @@ const home = @import("../slot/home.zig");
 const lock = @import("../slot/lock.zig");
 const orphans_mod = @import("../slot/orphans.zig");
 const state_mod = @import("../slot/state.zig");
+const trim_mod = @import("../slot/trim.zig");
 
 pub const Opts = struct {
     json: bool = false,
     remove: bool = false,
+    trim: bool = false,
     orphans: bool = false,
     numbers: []const u32 = &.{},
     paths: []const []const u8 = &.{},
@@ -75,27 +78,16 @@ pub fn run(base: app_mod.App, opts: Opts) !void {
         return refusal.refuse(app, mode, "not_a_repository", "Run `pfxrun slots` inside a repository.", .{}, null);
     const repo = try home.repo(app.gpa, try home.root(app.gpa, app.environ), main);
     if (opts.remove) return remove(app, mode, opts, repo);
+    if (opts.trim) return trim(app, mode, opts, repo);
 
     const found = try rows(app, repo);
-    const cache_path = try repo.cache(app.gpa);
-    const cache: ?[]const u8 = if (disk.isDirectory(app.io, cache_path)) cache_path else null;
+    const cache = try sharedCache(app, repo);
     var cache_bytes: ?u64 = null;
     var total_bytes: ?u64 = null;
     if (opts.size) {
-        var paths: std.ArrayList([]const u8) = .empty;
-        for (found) |row| try paths.append(app.gpa, row.path);
-        if (cache) |c| try paths.append(app.gpa, c);
-        const sizes = try disk.usage(app.gpa, app.io, app.launcher, paths.items);
-        var sum: u64 = 0;
-        for (found, sizes[0..found.len]) |*row, s| {
-            row.bytes = s;
-            sum += s;
-        }
-        if (cache != null) {
-            cache_bytes = sizes[found.len];
-            sum += sizes[found.len];
-        }
-        total_bytes = sum;
+        const sized = try measure(app, found, cache);
+        cache_bytes = sized.cache;
+        total_bytes = sized.total;
     }
     if (opts.json) {
         const body = try std.json.Stringify.valueAlloc(app.gpa, .{
@@ -136,6 +128,125 @@ pub fn run(base: app_mod.App, opts: Opts) !void {
     });
 }
 
+fn sharedCache(app: app_mod.App, repo: home.Repo) !?[]const u8 {
+    const path = try repo.cache(app.gpa);
+    return if (disk.isDirectory(app.io, path)) path else null;
+}
+
+const Sized = struct { cache: ?u64, total: u64 };
+
+fn measure(app: app_mod.App, found: []Row, cache: ?[]const u8) !Sized {
+    var paths: std.ArrayList([]const u8) = .empty;
+    for (found) |row| try paths.append(app.gpa, row.path);
+    if (cache) |c| try paths.append(app.gpa, c);
+    const sizes = try disk.usage(app.gpa, app.io, app.launcher, paths.items);
+    var sum: u64 = 0;
+    for (found, sizes[0..found.len]) |*row, s| {
+        row.bytes = s;
+        sum += s;
+    }
+    const cache_bytes: ?u64 = if (cache != null) sizes[found.len] else null;
+    return .{ .cache = cache_bytes, .total = sum + (cache_bytes orelse 0) };
+}
+
+const Trimmed = struct {
+    total: ?u64 = null,
+    removed: []const u32 = &.{},
+    busy: []const u32 = &.{},
+    freed: u64 = 0,
+    running: bool = false,
+};
+
+fn trim(app: app_mod.App, mode: refusal.Mode, opts: Opts, repo: home.Repo) !void {
+    if (!opts.dry_run and !opts.yes) return refusal.refuse(
+        app,
+        mode,
+        "confirmation_required",
+        "Nothing removed. Re-run with --dry-run to see what would go, or with --yes to remove it.",
+        .{},
+        null,
+    );
+    const cfg = config.load(app.gpa, app.io, app.environ) catch
+        return refusal.refuse(app, mode, "invalid_config", "Configuration is invalid. Fix ~/.config/pfxrun/config.json.", .{}, null);
+    const limit = cfg.sizeLimit();
+    const done: Trimmed = if (limit) |cap| try trimTo(app, opts.dry_run, repo, cap) else .{};
+
+    if (opts.json) {
+        const body = try std.json.Stringify.valueAlloc(app.gpa, .{
+            .dry_run = opts.dry_run,
+            .limit_bytes = limit,
+            .total_bytes = done.total,
+            .removed = done.removed,
+            .busy = done.busy,
+            .freed_bytes = done.freed,
+        }, .{ .whitespace = .indent_2 });
+        app.ui.payload("{s}\n", .{body});
+        app.ui.flush();
+        return;
+    }
+    const cap = limit orelse {
+        app.ui.info("No size limit: slotsSize is 0 in ~/.config/pfxrun/config.json. Nothing removed.", .{});
+        return;
+    };
+    if (done.running) {
+        app.ui.info("Another trim of these slots is running. Nothing removed.", .{});
+        return;
+    }
+    const taken = done.total.?;
+    if (done.removed.len == 0 and taken <= cap) {
+        app.ui.success("The slots take {f} of their {f} limit. Nothing to remove.", .{ ui.bytes(taken), ui.bytes(cap) });
+        return;
+    }
+    if (done.removed.len > 0) app.ui.success("{s} slot{s} {any} ({f}): the slots took {f} of their {f} limit.", .{
+        if (opts.dry_run) "Would remove" else "Removed",
+        plural(done.removed.len, "", "s"),
+        done.removed,
+        ui.bytes(done.freed),
+        ui.bytes(taken),
+        ui.bytes(cap),
+    });
+    const left = taken -| done.freed;
+    if (left > cap) {
+        const building = if (done.busy.len > 0) try std.fmt.allocPrint(app.gpa, ", and so do the slots building now ({any})", .{done.busy}) else "";
+        app.ui.warn("{f} stays above the {f} limit: the slot used last stays, so the next build is warm{s}.", .{ ui.bytes(left), ui.bytes(cap), building });
+    }
+}
+
+fn trimTo(app: app_mod.App, dry_run: bool, repo: home.Repo, cap: u64) !Trimmed {
+    const now = app_mod.nowSeconds(app.io);
+    const held = if (dry_run) null else try lock.tryTake(app.gpa, app.io, try trim_mod.marker(app.gpa, repo.dir), .{
+        .pid = std.c.getpid(),
+        .worktree = repo.main,
+        .label = "trimming the slots",
+        .since = now,
+    });
+    if (!dry_run and held == null) return .{ .running = true };
+    defer if (held) |h| h.release(app.io);
+
+    const found = try rows(app, repo);
+    const sized = try measure(app, found, try sharedCache(app, repo));
+    var measured: std.ArrayList(trim_mod.Measured) = .empty;
+    var busy: std.ArrayList(u32) = .empty;
+    for (found) |row| {
+        try measured.append(app.gpa, .{ .n = row.n, .bytes = row.bytes orelse 0, .used_at = row.used_at, .busy = row.busy });
+        if (row.busy) try busy.append(app.gpa, row.n);
+    }
+    var removed: std.ArrayList(u32) = .empty;
+    var freed: u64 = 0;
+    for (try trim_mod.pick(app.gpa, measured.items, sized.total, cap)) |n| switch (try trim_mod.evict(app.gpa, app.io, repo, n, now, dry_run)) {
+        .removed => {
+            try removed.append(app.gpa, n);
+            for (found) |row| if (row.n == n) {
+                freed += row.bytes orelse 0;
+            };
+        },
+        .busy => try busy.append(app.gpa, n),
+        .failed => app.ui.warn("Could not remove slot {d}.", .{n}),
+    };
+    if (!dry_run and removed.items.len > 0) _ = git.of(app, null).run(repo.main, &.{ "worktree", "prune" });
+    return .{ .total = sized.total, .removed = removed.items, .busy = busy.items, .freed = freed };
+}
+
 fn remove(app: app_mod.App, mode: refusal.Mode, opts: Opts, repo: home.Repo) !void {
     if (!opts.all and opts.numbers.len == 0) {
         return refusal.refuse(app, mode, "target_missing", "Name the slots to remove, or pass --all.", .{}, null);
@@ -161,30 +272,11 @@ fn remove(app: app_mod.App, mode: refusal.Mode, opts: Opts, repo: home.Repo) !vo
 
     var removed: std.ArrayList(u32) = .empty;
     var busy: std.ArrayList(u32) = .empty;
-    for (wanted.items) |n| {
-        const slot = try repo.slot(app.gpa, n);
-        const held = try lock.tryTake(app.gpa, app.io, slot.lock, .{
-            .pid = std.c.getpid(),
-            .worktree = "",
-            .label = "removing this slot",
-            .since = app_mod.nowSeconds(app.io),
-        }) orelse {
-            try busy.append(app.gpa, n);
-            continue;
-        };
-        defer held.release(app.io);
-        if (opts.dry_run) {
-            try removed.append(app.gpa, n);
-            continue;
-        }
-        const grave = try std.fmt.allocPrint(app.gpa, "{s}/.removed-{d}-{d}", .{ repo.dir, n, app_mod.nowSeconds(app.io) });
-        Io.Dir.renameAbsolute(slot.dir, grave, app.io) catch {
-            app.ui.warn("Could not remove slot {d}.", .{n});
-            continue;
-        };
-        Io.Dir.cwd().deleteTree(app.io, grave) catch {};
-        try removed.append(app.gpa, n);
-    }
+    for (wanted.items) |n| switch (try trim_mod.evict(app.gpa, app.io, repo, n, app_mod.nowSeconds(app.io), opts.dry_run)) {
+        .removed => try removed.append(app.gpa, n),
+        .busy => try busy.append(app.gpa, n),
+        .failed => app.ui.warn("Could not remove slot {d}.", .{n}),
+    };
     if (!opts.dry_run and removed.items.len > 0) {
         _ = git.of(app, null).run(repo.main, &.{ "worktree", "prune" });
     }
@@ -661,4 +753,93 @@ test "removing orphans asks for --yes, refuses a folder the scan did not offer, 
     try std.testing.expectEqual(done.total_bytes, done.reclaimed_bytes);
     try std.testing.expect(!exists(b.io, b.gone.dir));
     try std.testing.expect(exists(b.io, b.alive.dir));
+}
+
+const Trim = struct {
+    dry_run: bool,
+    limit_bytes: ?u64,
+    total_bytes: ?u64,
+    removed: []const u32,
+    busy: []const u32,
+    freed_bytes: u64,
+};
+
+fn slotUsedAt(b: *Bench, n: u32, used_at: i64) !home.Slot {
+    const slot = try b.alive.slot(b.arena, n);
+    try Io.Dir.cwd().createDirPath(b.io, slot.src);
+    try Io.Dir.cwd().writeFile(b.io, .{ .sub_path = try std.fs.path.join(b.arena, &.{ slot.src, "big.bin" }), .data = &@as([64 * 1024]u8, @splat('x')) });
+    try state_mod.save(b.arena, b.io, slot.state, .{ .source = b.alive.main, .head = "abc", .used_at = used_at });
+    return slot;
+}
+
+fn sizeLimit(b: *Bench, body: []const u8) !void {
+    const dir = try std.fs.path.join(b.arena, &.{ b.environ.get("HOME").?, ".config", "pfxrun" });
+    try Io.Dir.cwd().createDirPath(b.io, dir);
+    try Io.Dir.cwd().writeFile(b.io, .{ .sub_path = try std.fs.path.join(b.arena, &.{ dir, "config.json" }), .data = body });
+}
+
+test "trim removes the free slots used longest ago until the rest fits slotsSize, and leaves a busy slot and the one used last" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Bench = undefined;
+    try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+    try b.fake.repo(b.alive.main);
+    const one = try slotUsedAt(&b, 1, 300);
+    const two = try slotUsedAt(&b, 2, 100);
+    const three = try slotUsedAt(&b, 3, 200);
+    const four = try slotUsedAt(&b, 4, 50);
+    const holder = (try lock.tryTake(arena, b.io, three.lock, .{ .pid = 1, .worktree = b.alive.main, .label = "swift build", .since = 0 })).?;
+    defer holder.release(b.io);
+    try sizeLimit(&b, "{\"slotsSize\": 0.0001}");
+
+    try std.testing.expectError(error.Failed, b.run(.{ .trim = true, .cwd = b.alive.main }));
+    try std.testing.expect(exists(b.io, two.dir) and exists(b.io, four.dir));
+
+    try b.run(.{ .trim = true, .dry_run = true, .json = true, .cwd = b.alive.main });
+    const dry = try std.json.parseFromSliceLeaky(Trim, arena, b.out.buffered(), .{});
+    try std.testing.expectEqualSlices(u32, &.{ 4, 2 }, dry.removed);
+    try std.testing.expect(exists(b.io, two.dir) and exists(b.io, four.dir));
+
+    try b.run(.{ .trim = true, .yes = true, .json = true, .cwd = b.alive.main });
+    const done = try std.json.parseFromSliceLeaky(Trim, arena, b.out.buffered(), .{});
+    try std.testing.expectEqual(@as(?u64, 107374), done.limit_bytes);
+    try std.testing.expectEqualSlices(u32, &.{ 4, 2 }, done.removed);
+    try std.testing.expectEqualSlices(u32, &.{3}, done.busy);
+    try std.testing.expect(done.freed_bytes >= 2 * 64 * 1024 and done.freed_bytes < done.total_bytes.?);
+    if (exists(b.io, two.dir) or exists(b.io, four.dir)) {
+        std.debug.print("the slots used longest ago are still on disk after a trim past the limit\n", .{});
+        return error.TestUnexpectedResult;
+    }
+    if (!exists(b.io, one.src) or !exists(b.io, three.src)) {
+        std.debug.print("trim removed the slot used last or one a build holds, so the next build is cold or the running one fails\n", .{});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(b.fake.called(b.alive.main, "worktree prune"));
+
+    try b.run(.{ .trim = true, .yes = true, .cwd = b.alive.main });
+    try std.testing.expect(std.mem.indexOf(u8, b.out.buffered(), "stays above") != null);
+}
+
+test "with slotsSize 0, trim measures nothing and removes nothing" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Bench = undefined;
+    try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+    try b.fake.repo(b.alive.main);
+    _ = try slotUsedAt(&b, 2, 100);
+    try sizeLimit(&b, "{\"slotsSize\": 0}");
+
+    try b.run(.{ .trim = true, .yes = true, .json = true, .cwd = b.alive.main });
+    const done = try std.json.parseFromSliceLeaky(Trim, arena, b.out.buffered(), .{});
+    try std.testing.expect(done.limit_bytes == null and done.total_bytes == null and done.removed.len == 0);
+    if (b.tools.of("du").len != 0) {
+        std.debug.print("trim measured the slots with the limit off, a minute of disk scanning for nothing\n", .{});
+        return error.TestUnexpectedResult;
+    }
 }

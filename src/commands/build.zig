@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const app_mod = @import("../app.zig");
 const config = @import("../config.zig");
+const disk = @import("../disk.zig");
 const exec = @import("../exec.zig");
 const git = @import("../git.zig");
 const refusal = @import("../refusal.zig");
@@ -14,6 +15,7 @@ const output = @import("../slot/output.zig");
 const products_mod = @import("../slot/products.zig");
 const state_mod = @import("../slot/state.zig");
 const sync = @import("../slot/sync.zig");
+const trim = @import("../slot/trim.zig");
 
 pub const Opts = struct {
     argv: []const []const u8 = &.{},
@@ -244,7 +246,9 @@ fn inSlot(app: app_mod.App, g: git.Git, cfg: config.Config, slots_root: []const 
         slot.derived_data;
     const plain = args_mod.map(app.gpa, call.argv, .{ .worktree = call.top, .src = slot.src, .caller_cwd = call.cwd }, if (xcode) derived_data else null) catch
         return code.tool_missing;
-    const mapped = if (xcode) args_mod.withSharedCache(app.gpa, plain, slot.cache) catch return code.tool_missing else plain;
+    const scratch = if (xcode) null else args_mod.withScratchPath(app.gpa, plain, slot.swiftpm) catch return code.tool_missing;
+    const mapped = if (xcode) args_mod.withSharedCache(app.gpa, plain, slot.cache) catch return code.tool_missing else scratch orelse plain;
+    if (scratch != null) dropOwnBuildFolder(app, slot, plain, slot_cwd);
 
     const permit = acquire.permit(app, slots_root, cfg.slotJobs, call.holder, cfg.slotWait, call.watch, call.pause) catch null;
     const held = permit orelse
@@ -280,12 +284,34 @@ fn inSlot(app: app_mod.App, g: git.Git, cfg: config.Config, slots_root: []const 
         .used_at = app_mod.nowSeconds(app.io),
         .files = mirrored.files,
     }) catch {};
+    trimLater(app, cfg, std.fs.path.dirname(slot.dir) orelse slot.dir, call.top);
     app.ui.info("pfxrun: slot {d}: {s} exited {d} after {d}.{d}s", .{
         slot.n, std.fs.path.basename(call.argv[0]), status, @divTrunc(took, 1000), @divTrunc(@mod(took, 1000), 100),
     });
     if (status == 0) if (call.products) |dir| return leaveProducts(app, slot.n, derived_data, dir);
     app.ui.flush();
     return status;
+}
+
+fn trimLater(app: app_mod.App, cfg: config.Config, repo_dir: []const u8, top: []const u8) void {
+    if (cfg.sizeLimit() == null) return;
+    const marker = trim.marker(app.gpa, repo_dir) catch return;
+    if (!trim.due(app.io, marker, app_mod.nowSeconds(app.io))) return;
+    const self = std.process.executablePathAlloc(app.io, app.gpa) catch return;
+    _ = exec.launch(app.launcher, app.gpa, app.io, .{
+        .argv = &.{ self, "slots", "trim", "--yes" },
+        .cwd = top,
+        .environ = app.environ,
+        .stdio = .detached,
+    }) catch {};
+}
+
+fn dropOwnBuildFolder(app: app_mod.App, slot: home.Slot, argv: []const []const u8, slot_cwd: []const u8) void {
+    const package = args_mod.packageDir(app.gpa, argv, slot_cwd) catch return;
+    if (!std.mem.eql(u8, package, slot.src) and !disk.isInside(app.gpa, slot.src, package)) return;
+    const own = std.fs.path.join(app.gpa, &.{ package, ".build" }) catch return;
+    if (!disk.isDirectory(app.io, own)) return;
+    Io.Dir.cwd().deleteTree(app.io, own) catch {};
 }
 
 fn leaveProducts(app: app_mod.App, n: u32, derived_data: []const u8, dir: []const u8) u8 {
@@ -427,7 +453,7 @@ test "a command runs in the slot's copy of the folder, its exit code passes thro
     try std.testing.expect(contains(b.err.buffered(), "pfxrun: slot 1: swift exited 7"));
 
     const slot = try b.slot();
-    try std.testing.expectEqualStrings("build\n", b.tools.log("swift"));
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "build --scratch-path {s}\n", .{slot.swiftpm}), b.tools.log("swift"));
     try std.testing.expectEqualStrings(try std.fs.path.join(arena, &.{ slot.src, "App" }), b.tools.last("swift").?.cwd.?);
     const head = try b.fake.head(b.top);
     const checkout = try std.fmt.allocPrint(arena, "-c core.hooksPath=/dev/null worktree add -q -f --detach {s} {s}", .{ slot.src, head });
@@ -448,6 +474,92 @@ test "a command runs in the slot's copy of the folder, its exit code passes thro
         return error.TestUnexpectedResult;
     }
     try std.testing.expectEqualStrings(next, sync.checkedOut(arena, std.testing.io, slot.src).?);
+}
+
+test "every package a slot builds with SwiftPM shares the slot's one build folder, and the package's own .build in the slot goes" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Bench = undefined;
+    try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+    try b.file("Kit/Package.swift", "// Kit\n");
+    try b.file("Kit/.build/debug/Kit.o", "worktree's own\n");
+    _ = try b.fake.commit(b.top);
+    const slot = try b.slot();
+
+    try std.testing.expectEqual(@as(u8, 0), b.run(b.top, &.{ "swift", "build" }));
+    const stale = try std.fs.path.join(arena, &.{ slot.src, "Kit", ".build", "debug", "Kit.o" });
+    try Io.Dir.cwd().createDirPath(b.io, std.fs.path.dirname(stale).?);
+    try Io.Dir.cwd().writeFile(b.io, .{ .sub_path = stale, .data = "an old build\n" });
+
+    try std.testing.expectEqual(@as(u8, 0), b.run(b.top, &.{ "swift", "test", "--package-path", "Kit" }));
+    const wanted = try std.fmt.allocPrint(arena, "test --scratch-path {s} --package-path Kit\n", .{slot.swiftpm});
+    const sent = b.tools.log("swift");
+    if (!std.mem.endsWith(u8, sent, wanted)) {
+        std.debug.print("swift was sent\n{s}instead of a build into the slot's SwiftPM folder, so each package rebuilds what it depends on\n", .{sent});
+        return error.TestUnexpectedResult;
+    }
+    if (disk.isDirectory(b.io, try std.fs.path.join(arena, &.{ slot.src, "Kit", ".build" }))) {
+        std.debug.print("the package's old .build stayed in the slot: gigabytes no build reads again\n", .{});
+        return error.TestUnexpectedResult;
+    }
+    if (b.read("Kit/.build/debug/Kit.o") == null) {
+        std.debug.print("the worktree's own .build was deleted; only the slot's copy is pfxrun's\n", .{});
+        return error.TestUnexpectedResult;
+    }
+
+    try Io.Dir.cwd().createDirPath(b.io, std.fs.path.dirname(stale).?);
+    try Io.Dir.cwd().writeFile(b.io, .{ .sub_path = stale, .data = "a build of the caller's own\n" });
+    try std.testing.expectEqual(@as(u8, 0), b.run(b.top, &.{ "swift", "build", "--package-path", "Kit", "--scratch-path", "Kit/.build" }));
+    const own = try std.mem.join(arena, " ", b.tools.last("swift").?.argv);
+    if (std.mem.indexOf(u8, own, slot.swiftpm) != null or !disk.isDirectory(b.io, std.fs.path.dirname(stale).?)) {
+        std.debug.print("a command that names its own build folder got the slot's, or lost the folder it named\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn trims(b: *Bench) usize {
+    var n: usize = 0;
+    for (b.tools.calls.items) |c| {
+        if (c.stdio != .detached) continue;
+        if (c.argv.len == 4 and std.mem.eql(u8, c.argv[1], "slots") and std.mem.eql(u8, c.argv[2], "trim") and std.mem.eql(u8, c.argv[3], "--yes")) n += 1;
+    }
+    return n;
+}
+
+test "after a build, pfxrun trims the repository's slots in the background at most once an hour, and never with slotsSize 0" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Bench = undefined;
+    try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+    const slot = try b.slot();
+    const marker = try trim.marker(arena, std.fs.path.dirname(slot.dir).?);
+
+    try std.testing.expectEqual(@as(u8, 0), b.run(b.top, &.{ "swift", "build" }));
+    if (trims(&b) != 1) {
+        std.debug.print("a build with the default 60 GB limit started {d} background trims, so the slots grow past it unchecked\n", .{trims(&b)});
+        return error.TestUnexpectedResult;
+    }
+    const call = b.tools.calls.items[b.tools.calls.items.len - 1];
+    try std.testing.expectEqualStrings(b.top, call.cwd.?);
+    try std.testing.expectEqualStrings(b.environ.get("PFXRUN_SLOTS").?, call.env("PFXRUN_SLOTS").?);
+
+    try Io.Dir.cwd().writeFile(b.io, .{ .sub_path = marker, .data = "" });
+    try std.testing.expectEqual(@as(u8, 0), b.run(b.top, &.{ "swift", "build" }));
+    if (trims(&b) != 1) {
+        std.debug.print("a trim that ran a minute ago was started again, and every build pays for another scan of the slots\n", .{});
+        return error.TestUnexpectedResult;
+    }
+
+    try Io.Dir.cwd().deleteFile(b.io, marker);
+    try b.config("{\"slotsSize\": 0}");
+    try std.testing.expectEqual(@as(u8, 0), b.run(b.top, &.{ "swift", "build" }));
+    try std.testing.expectEqual(@as(usize, 1), trims(&b));
 }
 
 test "a fresh worktree of a commit the slot already holds mirrors nothing" {

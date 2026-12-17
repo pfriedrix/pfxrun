@@ -327,7 +327,17 @@ const Bench = struct {
     fn tested(self: *Bench) ![]const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
         for (self.tools.of("swift")) |c| {
-            if (c.argv.len > 1 and eq(c.argv[1], "test")) try out.append(self.arena, try std.mem.join(self.arena, " ", c.argv[1..]));
+            if (c.argv.len < 2 or !eq(c.argv[1], "test")) continue;
+            var words: std.ArrayList([]const u8) = .empty;
+            var i: usize = 1;
+            while (i < c.argv.len) : (i += 1) {
+                if (eq(c.argv[i], "--scratch-path")) {
+                    i += 1;
+                    continue;
+                }
+                try words.append(self.arena, c.argv[i]);
+            }
+            try out.append(self.arena, try std.mem.join(self.arena, " ", words.items));
         }
         return out.items;
     }
@@ -354,6 +364,11 @@ test "the first run tests every target and remembers them, the next runs nothing
         return error.TestUnexpectedResult;
     }
     try std.testing.expect(b.said("recorded 2 test targets as passed"));
+    const first = b.tools.last("swift").?.argv;
+    if (!eq(first[2], "--scratch-path") or !std.mem.endsWith(u8, first[3], "/1/SwiftPM")) {
+        std.debug.print("swift test built into {s} instead of the slot's SwiftPM folder, so each package rebuilds the packages it depends on\n", .{first[3]});
+        return error.TestUnexpectedResult;
+    }
 
     try std.testing.expectEqual(@as(u8, 0), b.run(.{ .package_path = "Acme" }));
     if ((try b.tested()).len != 1) {
