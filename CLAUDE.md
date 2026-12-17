@@ -62,7 +62,8 @@ scratch folder.
 `refusal.zig`, `ui.zig`, `config.zig`), and `src/slot/` the units of the build slots
 (`acquire`, `args`, `env`, `home`, `lock`, `orphans`, `output`, `products`, `state`,
 `sync`), `src/sim/` the units of the simulator run (`capabilities`, `config`, `defaults`, `devices`,
-`json`, `names`, `needs`, `plist`, `record`, `report`, `services`), and `src/xcode/` those of a worktree's Xcode
+`json`, `names`, `needs`, `plist`, `record`, `report`, `services`), `src/swiftpm/` those of `pfxrun test`
+(`digest`, `graph`, `manifest`, `passed`), and `src/xcode/` those of a worktree's Xcode
 state (`derived`, `packages`, `plist`, `settings`, `workspace`). `src/commands/` holds one file
 per subcommand, composing those units.
 Shared behavior belongs in a `src/` module with its own tests, not inside a command file.
@@ -255,7 +256,7 @@ Do not "simplify" `build.zig`'s separate `test_mod`: reusing the executable's mo
   `-derivedDataPath`, unless the caller names its own. The path is part of every compile command
   of a project with caching on, so moving or renaming it recompiles every slot once; and
   `slots remove --all` takes it only when no slot is busy, because a build writes into it.
-- **Exit codes 101–125 are a contract.** Callers that forward to pfxrun tell its own failure
+- **Exit codes 101–126 are a contract.** Callers that forward to pfxrun tell its own failure
   from the command's by them, so a number keeps its meaning. A new failure gets a new number,
   never a reused one.
 - **A slot's environment is a denylist, and it is the build's cache key.** Xcode hashes the
@@ -269,6 +270,14 @@ Do not "simplify" `build.zig`'s separate `test_mod`: reusing the executable's mo
   of its path. Anything that moves a slot must run `git worktree repair` in the moved checkout,
   because a prune drops a record whose path is gone and every later mirror into that slot then
   fails with 114.
+- **A test target's digest is a contract with the passed markers.** `swiftpm/digest.zig` decides what
+  `pfxrun test` sees: the files under the folders of the target's closure, the manifests, the root's
+  `Package.resolved`, `swift --version` and the arguments. A file a test reads from anywhere else is
+  invisible, and the test is skipped after it changes. Adding an input to the digest reruns every
+  test target once on every machine; leaving one out skips tests that should run. The digest uses
+  paths relative to the worktree, which is what lets one worktree's pass count in another.
+- **`dump-package` runs with `--scratch-path` in the repository's `tests/swiftpm`.** Without it SwiftPM
+  writes a `.build` folder into each package of the worktree, measured.
 - **Lock holder JSON is read from a stack buffer** and must be copied before parsing: the
   parsed strings point into it.
 
