@@ -193,6 +193,7 @@ Before, every branch got a simulator created from scratch. It booted cold in abo
 - **Disk.** A slot is a checkout plus its own build data, so it takes about what one worktree's DerivedData takes. On the app above a slot held about 30 GB, half of it Xcode's compilation cache, before the slots started sharing [one compilation cache](#pfxrun-build). The difference: without pfxrun, *every* worktree that builds grows its own DerivedData; with it, the number of slots stays the same however many worktrees you have.
   - A new slot is made only when builds overlap, so builds one at a time use one slot.
   - `slots` in [the settings](#settings) caps them (3 by default); `{"slots": 1}` suits a small disk.
+  - `slotsSize` caps what they take, 60 GB per repository by default: past it, [`slots trim`](#pfxrun-slots) removes the free slots used longest ago, in the background after a build.
   - `pfxrun slots --size` says what they take; `pfxrun slots remove` and `pfxrun slots remove --orphans` give it back.
 - **A slot is tied to its path.** Build records name absolute paths, so a slot moved to another folder rebuilds most of the project once.
 
@@ -303,6 +304,7 @@ It works for SwiftPM too: `pfxrun build -- swift test --package-path Packages/Co
 - A fresh worktree of a commit a slot already built compiles nothing. A worktree far from every slot rebuilds what differs, as a checkout moved in place would; a one-file edit costs what it costs anywhere.
 - The build folder is named after `-project` or `-workspace`, or, when neither is given, after the one `.xcodeproj` in the folder the command runs in. So `xcodebuild -scheme App build` and `xcodebuild -project Acme.xcodeproj -scheme App build` share one warm build instead of keeping two.
 - What the build makes stays in the slot. To get the app back into your worktree, use `--products` (next).
+- `swift build`, `swift test` and `swift run` get `--scratch-path` pointed at the slot's one `SwiftPM` folder, unless you pass `--scratch-path` or `--build-path` yourself. Every package the slot builds shares it, so a package another one depends on is compiled once per slot, not once inside each dependent's `.build`. Measured on three local packages that depend on one another: building them one after another into the shared folder recompiled nothing, and took half the disk. A package's own `.build` left in the slot by an earlier pfxrun is deleted on its first build; the one in your worktree is never touched.
 
 #### Getting the app back: `--products`
 
@@ -426,6 +428,15 @@ slot 2  13.8 GB  free  last built /Users/me/src/app at 9b1e7c20, 4h ago
 shared compilation cache  11.6 GB
 39.6 GB in 2 slots and their shared compilation cache.
 ```
+
+**Keeping them under a size.** `slotsSize` in [the settings](#settings) caps a repository's slots and their shared compilation cache: 60 GB by default. After a build, at most once an hour, pfxrun runs `pfxrun slots trim --yes` in the background, so the build does not wait for the measuring (about 45 s on 80 GB). Past the limit, it removes the free slots used longest ago, one by one, until the rest fits. It never removes a slot a build holds, nor the one used last, so the next build in the repository still starts warm. A removed slot is built cold the next time it is needed.
+
+```
+$ pfxrun slots trim --dry-run
+✓ Would remove slot { 2 } (25 GB): the slots took 81 GB of their 60 GB limit.
+```
+
+`pfxrun slots trim --yes` does it at once; `{"slotsSize": 0}` turns the limit off. With `--json` it answers `{"dry_run", "limit_bytes", "total_bytes", "removed": [n…], "busy": [n…], "freed_bytes"}`, with `limit_bytes` and `total_bytes` `null` when the limit is off.
 
 **Removing slots.** `pfxrun slots remove <n>… --yes` removes the numbered slots; `--all` removes every slot of the repository and their shared compilation cache. Nothing goes without `--yes`; `--dry-run` says which would. A slot a build holds is left alone and named, and then the cache stays too. A slot's checkout is a git worktree of the repository, so `git worktree list` shows it while it exists; removing a slot prunes it.
 
@@ -958,7 +969,7 @@ A refusal prints `{"error": {"code", "message", "choices"}}` on stdout and exits
 `~/.config/pfxrun/config.json`, when it exists. There is no command to write it; edit it by hand. Unknown keys are ignored; a file that does not parse makes `pfxrun build` exit `101`.
 
 ```json
-{ "slots": 3, "slotJobs": 3, "slotWait": 1800 }
+{ "slots": 3, "slotJobs": 3, "slotWait": 1800, "slotsSize": 60 }
 ```
 
 | Key | Default | Meaning |
@@ -966,6 +977,7 @@ A refusal prints `{"error": {"code", "message", "choices"}}` on stdout and exits
 | `slots` | `3` | Build slots per repository, 1–16; a number outside that is clamped |
 | `slotJobs` | `3` | `pfxrun build` commands running at once on the machine, across repositories, 1–32 |
 | `slotWait` | `1800` | Seconds `pfxrun build` waits for a slot, and then for a permit, before it exits 110 |
+| `slotsSize` | `60` | Gigabytes a repository's slots and their shared compilation cache may take before [`slots trim`](#pfxrun-slots) removes the free ones used longest ago; a fraction is allowed, `0` turns it off |
 
 ### Environment
 
@@ -999,7 +1011,7 @@ No. Xcode builds in its own DerivedData, and pfxrun does not change that. For th
 <details>
 <summary><b>How much disk will this take?</b></summary>
 
-About one DerivedData per slot, plus one compilation cache shared by the repository's slots: 3 slots at most by default, however many worktrees you have. `pfxrun slots --size` shows the numbers, and `{"slots": 1}` in the [settings](#settings) keeps it to one. See [What it costs](#what-it-costs).
+About one DerivedData and one SwiftPM build folder per slot, plus one compilation cache shared by the repository's slots: 3 slots at most by default, however many worktrees you have, and no more than 60 GB per repository, which `slotsSize` in the [settings](#settings) changes. `pfxrun slots --size` shows the numbers, and `{"slots": 1}` keeps it to one slot. See [What it costs](#what-it-costs).
 
 </details>
 
@@ -1077,7 +1089,7 @@ src/
   commands/         one file per subcommand: build, forget, needs, prepare,
                     shim, sim, slots, test, xcodebuild
   slot/             the build slots: acquire, args, env, home, lock, orphans,
-                    output, products, state, sync
+                    output, products, state, sync, trim
   sim/              the simulator run: capabilities, config, defaults, devices,
                     json, names, needs, plist, record, report, services
   swiftpm/          the test digests: manifest (dump-package's JSON), graph

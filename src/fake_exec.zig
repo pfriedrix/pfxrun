@@ -128,7 +128,7 @@ pub const Fake = struct {
                 errdefer gpa.free(stdout);
                 return .{ .stdout = stdout, .stderr = try gpa.dupe(u8, err), .code = code };
             },
-            .inherit, .forward => {},
+            .inherit, .forward, .detached => {},
         }
         return .{ .stdout = &.{}, .stderr = &.{}, .code = code };
     }

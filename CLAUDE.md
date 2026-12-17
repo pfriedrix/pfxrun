@@ -61,7 +61,7 @@ scratch folder.
 `src/` holds the units — one concern per file (`git.zig`, `disk.zig`, `exec.zig`,
 `refusal.zig`, `ui.zig`, `config.zig`), and `src/slot/` the units of the build slots
 (`acquire`, `args`, `env`, `home`, `lock`, `orphans`, `output`, `products`, `state`,
-`sync`), `src/sim/` the units of the simulator run (`capabilities`, `config`, `defaults`, `devices`,
+`sync`, `trim`), `src/sim/` the units of the simulator run (`capabilities`, `config`, `defaults`, `devices`,
 `json`, `names`, `needs`, `plist`, `record`, `report`, `services`), `src/swiftpm/` those of `pfxrun test`
 (`digest`, `graph`, `manifest`, `passed`), and `src/xcode/` those of a worktree's Xcode
 state (`derived`, `packages`, `plist`, `settings`, `workspace`). `src/commands/` holds one file
@@ -265,6 +265,22 @@ Do not "simplify" `build.zig`'s separate `test_mod`: reusing the executable's mo
   `slot/env.forCommand` drops git's repository variables and terminal and session ones; a new
   terminal or agent that exports its own per-session variable belongs on that list. The test
   compares `env | sort` from two worktrees and two sessions byte for byte.
+- **A slot's SwiftPM folder is a contract with the builds already in it.** `args.withScratchPath` sends
+  every `swift build|test|run` in a slot to `<slot>/SwiftPM`, shared by all the slot's packages, so a
+  package another depends on is compiled once rather than inside each dependent's `.build`. Renaming
+  the folder or giving each package its own recompiles every package once on every machine. Measured
+  on Swift 6.4: packages built one after another into one scratch path recompile nothing, as long as
+  their `Package.resolved` pins agree; pins that differ re-check-out that dependency on each switch.
+  A package's own `.build` in the slot is deleted on its first build, and only when the package lies
+  inside the slot's checkout: a `--package-path` outside it points at the caller's folder.
+- **`slots trim` is started detached, after the build, at most once an hour.** Measuring 80 GB of slots
+  takes about 45 s, so `build` launches `pfxrun slots trim --yes` with `exec.Stdio.detached` (a
+  `/bin/sh` that backgrounds it, in a process group of its own so a Ctrl-C on the build does not stop a
+  removal halfway) and returns. The hour is the mtime of `<repo>/trim.lock`, which the trim's own lock
+  rewrites; a `--dry-run` takes no lock and so does not postpone the next trim. `trim.pick` never
+  returns a busy slot or the one used last: removing that one makes the next build cold, and a lone
+  slot above the limit would be removed after every build. Tests see the launch in `fake_exec`, with
+  `stdio` `.detached`; nothing in a test spawns it.
 - **A slot's checkout is a git worktree of the repository.** It is made with
   `git worktree add`, so `git worktree list` in the repository shows it, and git keeps a record
   of its path. Anything that moves a slot must run `git worktree repair` in the moved checkout,

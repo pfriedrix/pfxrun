@@ -105,6 +105,13 @@ const usage =
     \\    --dry-run              say which would go
     \\    -y, --yes              go ahead — without it (or --dry-run) nothing is removed
     \\    --json                 print what was (or would be) removed
+    \\  slots trim               Bring the slots back under slotsSize (60 GB by default):
+    \\                           remove the free slots used longest ago, never a busy one
+    \\                           or the one used last. Runs by itself in the background
+    \\                           after a build, at most once an hour
+    \\    --dry-run              say which would go
+    \\    -y, --yes              go ahead — without it (or --dry-run) nothing is removed
+    \\    --json                 print what was (or would be) removed
     \\  slots orphans            The slots of repositories whose checkout no longer exists,
     \\                           from anywhere: folder, checkout and size, biggest first
     \\    --json                 print them instead of a table
@@ -237,12 +244,19 @@ fn slotsOpts(gpa: std.mem.Allocator, args: []const []const u8) !slots_cmd.Opts {
     } else if (args.len > 0 and eq(args[0], "orphans")) {
         opts.orphans = true;
         i = 1;
+    } else if (args.len > 0 and eq(args[0], "trim")) {
+        opts.trim = true;
+        i = 1;
     }
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (eq(arg, "--json")) {
             opts.json = true;
-        } else if (!opts.remove and !opts.orphans and eq(arg, "--size")) {
+        } else if (opts.trim and (eq(arg, "--yes") or eq(arg, "-y"))) {
+            opts.yes = true;
+        } else if (opts.trim and eq(arg, "--dry-run")) {
+            opts.dry_run = true;
+        } else if (!opts.remove and !opts.orphans and !opts.trim and eq(arg, "--size")) {
             opts.size = true;
         } else if (opts.remove and eq(arg, "--all")) {
             opts.all = true;
@@ -595,6 +609,12 @@ test "slots remove takes slot numbers or --all, and nothing else lands in the li
     try std.testing.expect(all.all and all.dry_run);
 
     try std.testing.expectError(error.UnknownOption, slotsOpts(arena, &.{ "remove", "two" }));
+
+    const trimmed = try slotsOpts(arena, &.{ "trim", "--yes", "--json" });
+    try std.testing.expect(trimmed.trim and trimmed.yes and trimmed.json and !trimmed.remove);
+    try std.testing.expect((try slotsOpts(arena, &.{ "trim", "--dry-run" })).dry_run);
+    try std.testing.expectError(error.UnknownOption, slotsOpts(arena, &.{ "trim", "2" }));
+    try std.testing.expectError(error.UnknownOption, slotsOpts(arena, &.{ "trim", "--size" }));
     if (slotsOpts(arena, &.{"--all"})) |_| {
         std.debug.print("--all was accepted on the slot list, where it reads as a removal that never happens\n", .{});
         return error.TestUnexpectedResult;
@@ -752,6 +772,7 @@ test {
     _ = @import("slot/products.zig");
     _ = @import("slot/state.zig");
     _ = @import("slot/sync.zig");
+    _ = @import("slot/trim.zig");
     _ = @import("swiftpm/digest.zig");
     _ = @import("swiftpm/graph.zig");
     _ = @import("swiftpm/manifest.zig");

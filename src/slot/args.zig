@@ -64,6 +64,48 @@ pub fn withSharedCache(gpa: std.mem.Allocator, words: []const []const u8, cache:
     return out;
 }
 
+const swift_building = [_][]const u8{ "build", "test", "run" };
+const swift_tools = [_][]const u8{ "swift-build", "swift-test", "swift-run" };
+const scratch_flags = [_][]const u8{ "--scratch-path", "--build-path" };
+
+fn swiftCommandEnd(argv: []const []const u8) ?usize {
+    if (argv.len == 0) return null;
+    const tool = std.fs.path.basename(argv[0]);
+    if (oneOf(tool, &swift_tools)) return 1;
+    if (std.mem.eql(u8, tool, "swift") and argv.len > 1 and oneOf(argv[1], &swift_building)) return 2;
+    return null;
+}
+
+fn flagValue(argv: []const []const u8, flags: []const []const u8) ?[]const u8 {
+    var i: usize = 1;
+    while (i < argv.len) : (i += 1) {
+        const word = argv[i];
+        if (std.mem.eql(u8, word, "--")) return null;
+        for (flags) |flag| {
+            if (std.mem.eql(u8, word, flag)) return if (i + 1 < argv.len) argv[i + 1] else "";
+            if (word.len > flag.len and std.mem.startsWith(u8, word, flag) and word[flag.len] == '=') return word[flag.len + 1 ..];
+        }
+    }
+    return null;
+}
+
+pub fn withScratchPath(gpa: std.mem.Allocator, argv: []const []const u8, scratch: []const u8) !?[]const []const u8 {
+    const at = swiftCommandEnd(argv) orelse return null;
+    if (flagValue(argv, &scratch_flags) != null) return null;
+    const out = try gpa.alloc([]const u8, argv.len + 2);
+    @memcpy(out[0..at], argv[0..at]);
+    out[at] = "--scratch-path";
+    out[at + 1] = scratch;
+    @memcpy(out[at + 2 ..], argv[at..]);
+    return out;
+}
+
+pub fn packageDir(gpa: std.mem.Allocator, argv: []const []const u8, cwd: []const u8) ![]const u8 {
+    const given = flagValue(argv, &.{"--package-path"}) orelse return cwd;
+    if (given.len == 0) return cwd;
+    return std.fs.path.resolvePosix(gpa, &.{ cwd, given });
+}
+
 fn oneOf(word: []const u8, list: []const []const u8) bool {
     for (list) |item| if (std.mem.eql(u8, word, item)) return true;
     return false;
@@ -419,4 +461,60 @@ test "a folder with no project, two projects or a workspace keeps the folder-nam
     try std.testing.expect(soleProject(&.{ "Package.swift", "Sources" }) == null);
     try std.testing.expect(soleProject(&.{ "App.xcodeproj", "Other.xcodeproj" }) == null);
     try std.testing.expect(soleProject(&.{ "App.xcodeproj", "App.xcworkspace" }) == null);
+}
+
+test "a swift build, test or run in a slot builds into the slot's one SwiftPM folder, put right after the subcommand" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const out = (try withScratchPath(arena, &.{ "swift", "test", "--package-path", "/s/1/src/Kit", "--filter", "A" }, "/s/1/SwiftPM")).?;
+    const want: []const []const u8 = &.{ "swift", "test", "--scratch-path", "/s/1/SwiftPM", "--package-path", "/s/1/src/Kit", "--filter", "A" };
+    try std.testing.expectEqual(want.len, out.len);
+    for (want, out) |w, o| try std.testing.expectEqualStrings(w, o);
+
+    const tool = (try withScratchPath(arena, &.{ "/usr/bin/swift-build", "-c", "release" }, "/s/1/SwiftPM")).?;
+    try std.testing.expectEqualStrings("--scratch-path", tool[1]);
+    try std.testing.expectEqualStrings("-c", tool[3]);
+
+    const run = (try withScratchPath(arena, &.{ "swift", "run", "Tool", "--", "--scratch-path", "x" }, "/s/1/SwiftPM")).?;
+    if (!std.mem.eql(u8, run[2], "--scratch-path") or !std.mem.eql(u8, run[3], "/s/1/SwiftPM")) {
+        std.debug.print("an argument after -- belongs to the program swift run starts, yet it kept the package's build out of the slot's folder\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a swift command that names its own build folder, or builds nothing, keeps its arguments" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const own = [_][]const []const u8{
+        &.{ "swift", "build", "--scratch-path", "/mine" },
+        &.{ "swift", "test", "--scratch-path=/mine" },
+        &.{ "swift", "build", "--build-path", "/mine" },
+        &.{ "swift-test", "--build-path=/mine" },
+    };
+    for (own) |argv| if (try withScratchPath(arena, argv, "/s/1/SwiftPM")) |out| {
+        std.debug.print("a caller's own build folder got a second one beside it, and SwiftPM takes the last: {s}\n", .{out[2]});
+        return error.TestUnexpectedResult;
+    };
+    const other = [_][]const []const u8{
+        &.{ "swift", "package", "resolve" },
+        &.{ "swift", "--version" },
+        &.{"swift"},
+        &.{ "xcodebuild", "build" },
+        &.{ "swiftc", "x.swift" },
+    };
+    for (other) |argv| try std.testing.expect(try withScratchPath(arena, argv, "/s/1/SwiftPM") == null);
+}
+
+test "the package a swift command builds is its --package-path, read from the folder it runs in, or that folder" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqualStrings("/s/1/src/Kit", try packageDir(arena, &.{ "swift", "test", "--package-path", "/s/1/src/Kit" }, "/s/1/src/App"));
+    try std.testing.expectEqualStrings("/s/1/src/Kit", try packageDir(arena, &.{ "swift", "test", "--package-path=../Kit" }, "/s/1/src/App"));
+    try std.testing.expectEqualStrings("/s/1/src/App", try packageDir(arena, &.{ "swift", "build" }, "/s/1/src/App"));
 }

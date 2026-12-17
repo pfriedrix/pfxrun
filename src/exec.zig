@@ -139,6 +139,33 @@ pub fn foreground(
     return statusOf(term);
 }
 
+pub fn detach(
+    gpa: std.mem.Allocator,
+    io: Io,
+    argv: []const []const u8,
+    cwd: ?[]const u8,
+    environ: ?*const std.process.Environ.Map,
+) Error!u8 {
+    const words = try gpa.alloc([]const u8, argv.len + 4);
+    defer gpa.free(words);
+    words[0] = "/bin/sh";
+    words[1] = "-c";
+    words[2] = "\"$@\" </dev/null >/dev/null 2>&1 &";
+    words[3] = "pfxrun-detached";
+    @memcpy(words[4..], argv);
+    var child = std.process.spawn(io, .{
+        .argv = words,
+        .cwd = cwdOption(cwd),
+        .environ_map = environ,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    }) catch return Error.SpawnFailed;
+    const term = child.wait(io) catch return Error.SpawnFailed;
+    return exitCode(term);
+}
+
 pub const Sink = struct {
     context: *anyopaque,
     write: *const fn (context: *anyopaque, index: usize, bytes: []const u8) void,
@@ -199,6 +226,7 @@ pub const Stdio = union(enum) {
     inherit,
     forward,
     stream: Sink,
+    detached,
 };
 
 pub const Launch = struct {
@@ -220,6 +248,7 @@ pub fn launch(launcher: ?Launcher, gpa: std.mem.Allocator, io: Io, l: Launch) Er
         .inherit => status(try inheritWith(io, l.argv, l.cwd, l.environ)),
         .forward => status(try foreground(io, l.argv, l.cwd, l.environ)),
         .stream => |sink| status(try stream(gpa, io, l.argv, l.cwd, l.environ, sink)),
+        .detached => status(try detach(gpa, io, l.argv, l.cwd, l.environ)),
     };
 }
 
@@ -295,4 +324,48 @@ test "with no launcher a command runs as a process in the given folder, its stdo
     try std.testing.expectEqualStrings(folder, captured.trimmed());
     try std.testing.expectEqual(@as(u8, 4), (try launch(null, gpa, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", "exit 4" }, .stdio = .inherit })).code);
     try std.testing.expectError(Error.SpawnFailed, launch(null, gpa, std.testing.io, .{ .argv = &.{"/nonexistent/xcrun"} }));
+}
+
+extern "c" fn getpgrp() std.c.pid_t;
+
+test "a detached command is handed off at once, outlives the wait and runs in a process group of its own" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gpa = std.testing.allocator;
+    const folder = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(folder);
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    try environ.put("PATH", "/usr/bin:/bin");
+
+    const started = Io.Timestamp.now(std.testing.io, .awake);
+    const out = try launch(null, gpa, std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 0.5; ps -o pgid= -p $$ > group.tmp; mv group.tmp group" },
+        .cwd = folder,
+        .environ = &environ,
+        .stdio = .detached,
+    });
+    const waited_ms = @divTrunc(Io.Timestamp.now(std.testing.io, .awake).nanoseconds - started.nanoseconds, std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u8, 0), out.code);
+    if (waited_ms >= 500) {
+        std.debug.print("launching a detached command took {d} ms, as long as the command itself: the build waits for its own cleanup\n", .{waited_ms});
+        return error.TestUnexpectedResult;
+    }
+
+    var group: ?[]u8 = null;
+    defer if (group) |g| gpa.free(g);
+    for (0..100) |_| {
+        group = tmp.dir.readFileAlloc(std.testing.io, "group", gpa, .limited(64)) catch null;
+        if (group != null) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(50), .awake);
+    }
+    const written = group orelse {
+        std.debug.print("the detached command never finished: it died with the launch that started it\n", .{});
+        return error.TestUnexpectedResult;
+    };
+    const pgid = try std.fmt.parseInt(i32, std.mem.trim(u8, written, " \n"), 10);
+    if (pgid == getpgrp()) {
+        std.debug.print("the detached command shares pfxrun's process group, so Ctrl-C on the build stops the cleanup halfway\n", .{});
+        return error.TestUnexpectedResult;
+    }
 }
