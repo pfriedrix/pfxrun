@@ -85,6 +85,19 @@ fn trimmed(text: ?[]u8) ?[]const u8 {
     return if (out.len == 0) null else out;
 }
 
+const Located = struct { top: []const u8, head: []const u8, main: []const u8 };
+
+fn located(g: git.Git, cwd: []const u8) ?Located {
+    const out = g.run(cwd, &.{ "rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir", "HEAD^{commit}" }) orelse return null;
+    var lines = std.mem.tokenizeScalar(u8, out, '\n');
+    const top = std.mem.trim(u8, lines.next() orelse return null, " \t\r");
+    const common = std.mem.trim(u8, lines.next() orelse return null, " \t\r");
+    const head = std.mem.trim(u8, lines.next() orelse return null, " \t\r");
+    if (lines.next() != null or top.len == 0 or head.len == 0) return null;
+    const main = if (std.mem.eql(u8, std.fs.path.basename(common), ".git")) std.fs.path.dirname(common) orelse top else top;
+    return .{ .top = top, .head = head, .main = main };
+}
+
 fn mainCheckout(g: git.Git, cwd: []const u8, top: []const u8) []const u8 {
     const common = trimmed(g.run(cwd, &.{ "rev-parse", "--path-format=absolute", "--git-common-dir" })) orelse return top;
     if (!std.mem.eql(u8, std.fs.path.basename(common), ".git")) return top;
@@ -115,11 +128,16 @@ pub fn run(base: app_mod.App, opts: Opts) u8 {
 
     var git_env = env.forGit(app.gpa, app.environ) catch return code.tool_missing;
     const g = git.of(app, &git_env);
-    const top = trimmed(g.run(cwd, &.{ "rev-parse", "--show-toplevel" })) orelse
-        return refuse(app, code.not_a_repository, "not_a_repository", "{s} is not inside a git repository.", .{cwd});
-    const head = trimmed(g.run(top, &.{ "rev-parse", "--verify", "-q", "HEAD^{commit}" })) orelse
-        return refuse(app, code.usage, "usage_error", "{s} has no commit yet; a slot mirrors a commit plus your changes.", .{top});
-    const main = mainCheckout(g, cwd, top);
+    const repo_of = located(g, cwd) orelse slow: {
+        const top = trimmed(g.run(cwd, &.{ "rev-parse", "--show-toplevel" })) orelse
+            return refuse(app, code.not_a_repository, "not_a_repository", "{s} is not inside a git repository.", .{cwd});
+        const head = trimmed(g.run(top, &.{ "rev-parse", "--verify", "-q", "HEAD^{commit}" })) orelse
+            return refuse(app, code.usage, "usage_error", "{s} has no commit yet; a slot mirrors a commit plus your changes.", .{top});
+        break :slow Located{ .top = top, .head = head, .main = mainCheckout(g, cwd, top) };
+    };
+    const top = repo_of.top;
+    const head = repo_of.head;
+    const main = repo_of.main;
     const products = if (opts.products) |dir| products_mod.destination(app.gpa, top, dir) catch return code.tool_missing else null;
     if (products) |dir| if (products_mod.insideWorktree(top, dir)) |rel| {
         const probe = std.fs.path.join(app.gpa, &.{ if (rel.len == 0) "." else rel, "Build", "Products" }) catch return code.tool_missing;
@@ -417,7 +435,19 @@ test "a command runs in the slot's copy of the folder, its exit code passes thro
         std.debug.print("the slot's checkout was not made as a detached worktree of the commit with hooks off, so a repository's hooks run on every new slot:\n{s}\n", .{try b.fake.log()});
         return error.TestUnexpectedResult;
     }
-    try std.testing.expect(b.fake.called(slot.src, try std.fmt.allocPrint(arena, "reset -q --mixed {s}", .{head})));
+    if (b.fake.called(slot.src, try std.fmt.allocPrint(arena, "reset -q --mixed {s}", .{head}))) {
+        std.debug.print("a slot made at the worktree's commit was reset to it again, which rewrites its index on every build for nothing\n", .{});
+        return error.TestUnexpectedResult;
+    }
+
+    try b.file("App/x.txt", "y\n");
+    const next = try b.fake.commit(b.top);
+    _ = b.run(b.top, &.{ "swift", "build" });
+    if (!b.fake.called(slot.src, try std.fmt.allocPrint(arena, "reset -q --mixed {s}", .{next}))) {
+        std.debug.print("the slot kept its old commit after the worktree moved, so a build script that asks git sees the wrong one:\n{s}\n", .{try b.fake.log()});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqualStrings(next, sync.checkedOut(arena, std.testing.io, slot.src).?);
 }
 
 test "a fresh worktree of a commit the slot already holds mirrors nothing" {
@@ -793,4 +823,34 @@ test "a build that took a free slot at once prints no waiting line" {
 fn pathExists(io: Io, path: []const u8) bool {
     _ = Io.Dir.cwd().statFile(io, path, .{}) catch return false;
     return true;
+}
+
+test "one rev-parse finds the worktree, its commit and the main checkout, and a folder outside git or without a commit is still refused by name" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Bench = undefined;
+    try b.init(arena, std.testing.io, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+
+    try std.testing.expectEqual(@as(u8, 0), b.run(b.top, &.{ "swift", "build" }));
+    var asked: usize = 0;
+    for (b.fake.calls.items) |line| {
+        if (std.mem.indexOf(u8, line, " rev-parse ") != null) asked += 1;
+    }
+    if (asked != 1) {
+        std.debug.print("a build asked git rev-parse {d} times; each one is a git process on every build:\n{s}\n", .{ asked, try b.fake.log() });
+        return error.TestUnexpectedResult;
+    }
+
+    const empty = try std.fs.path.join(arena, &.{ b.dir, "empty" });
+    try Io.Dir.cwd().createDirPath(b.io, empty);
+    try b.fake.repo(empty);
+    try std.testing.expectEqual(code.usage, b.run(empty, &.{ "swift", "build" }));
+    try std.testing.expect(contains(b.err.buffered(), "has no commit yet"));
+
+    const loose = try std.fs.path.join(arena, &.{ b.dir, "loose" });
+    try Io.Dir.cwd().createDirPath(b.io, loose);
+    try std.testing.expectEqual(code.not_a_repository, b.run(loose, &.{ "swift", "build" }));
 }

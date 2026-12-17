@@ -9,6 +9,7 @@ const Commit = struct { id: []const u8, files: []const File };
 
 const Worktree = struct {
     path: []const u8,
+    admin: []const u8,
     branch: ?[]const u8,
     detached: ?usize = null,
 };
@@ -46,8 +47,9 @@ pub const Fake = struct {
         try Io.Dir.cwd().createDirPath(self.io, try std.fs.path.join(self.arena, &.{ main, ".git" }));
         var r: Repo = .{ .main = main };
         try r.branches.append(self.arena, .{ .name = "main", .commit = null });
-        try r.worktrees.append(self.arena, .{ .path = main, .branch = "main" });
+        try r.worktrees.append(self.arena, .{ .path = main, .admin = try std.fs.path.join(self.arena, &.{ main, ".git" }), .branch = "main" });
         try self.repos.append(self.arena, r);
+        try self.writeHead(.{ .repo = self.repos.items.len - 1, .tree = 0 });
     }
 
     pub fn commit(self: *Fake, path: []const u8) ![]const u8 {
@@ -80,6 +82,7 @@ pub const Fake = struct {
         const w = self.tree(at);
         w.detached = self.headOf(at);
         w.branch = null;
+        try self.writeHead(at);
     }
 
     pub fn head(self: *Fake, path: []const u8) ![]const u8 {
@@ -143,6 +146,31 @@ pub const Fake = struct {
             };
             try self.repos.items[at.repo].branches.append(self.arena, .{ .name = name, .commit = c });
         } else w.detached = c;
+        try self.writeHead(at);
+    }
+
+    fn writeHead(self: *Fake, at: Where) !void {
+        const w = self.tree(at).*;
+        const body = if (w.branch) |name|
+            try std.fmt.allocPrint(self.arena, "ref: refs/heads/{s}\n", .{name})
+        else
+            try std.fmt.allocPrint(self.arena, "{s}\n", .{if (w.detached) |c| self.commits.items[c].id else &zero_id});
+        try Io.Dir.cwd().createDirPath(self.io, w.admin);
+        try Io.Dir.cwd().writeFile(self.io, .{ .sub_path = try std.fs.path.join(self.arena, &.{ w.admin, "HEAD" }), .data = body });
+    }
+
+    fn adminFor(self: *Fake, r: *const Repo, path: []const u8) ![]const u8 {
+        const name = std.fs.path.basename(path);
+        var n: usize = 0;
+        while (true) : (n += 1) {
+            const candidate = if (n == 0)
+                try std.fmt.allocPrint(self.arena, "{s}/.git/worktrees/{s}", .{ r.main, name })
+            else
+                try std.fmt.allocPrint(self.arena, "{s}/.git/worktrees/{s}{d}", .{ r.main, name, n });
+            for (r.worktrees.items) |w| {
+                if (std.mem.eql(u8, w.admin, candidate)) break;
+            } else return candidate;
+        }
     }
 
     fn resolve(self: *Fake, at: Where, rev: []const u8) ?usize {
@@ -160,15 +188,17 @@ pub const Fake = struct {
             try Io.Dir.cwd().createDirPath(self.io, std.fs.path.dirname(full).?);
             try Io.Dir.cwd().writeFile(self.io, .{ .sub_path = full, .data = f.data });
         };
-        const marker = try std.fmt.allocPrint(self.arena, "gitdir: {s}/.git/worktrees/{s}\n", .{ r.main, std.fs.path.basename(path) });
+        const admin = try self.adminFor(r, path);
+        const marker = try std.fmt.allocPrint(self.arena, "gitdir: {s}\n", .{admin});
         try Io.Dir.cwd().writeFile(self.io, .{ .sub_path = try std.fs.path.join(self.arena, &.{ path, ".git" }), .data = marker });
         switch (how) {
             .branch => |name| {
                 try r.branches.append(self.arena, .{ .name = name, .commit = c });
-                try r.worktrees.append(self.arena, .{ .path = path, .branch = name });
+                try r.worktrees.append(self.arena, .{ .path = path, .admin = admin, .branch = name });
             },
-            .detach => try r.worktrees.append(self.arena, .{ .path = path, .branch = null, .detached = c }),
+            .detach => try r.worktrees.append(self.arena, .{ .path = path, .admin = admin, .branch = null, .detached = c }),
         }
+        try self.writeHead(.{ .repo = repo_index, .tree = r.worktrees.items.len - 1 });
     }
 
     fn tracked(self: *Fake, at: Where) []const File {
@@ -309,6 +339,10 @@ pub const Fake = struct {
         const eql = std.mem.eql;
 
         if (eql(u8, asked, "rev-parse --show-toplevel")) return std.fmt.allocPrint(gpa, "{s}\n", .{self.tree(at).path});
+        if (eql(u8, asked, "rev-parse --show-toplevel --path-format=absolute --git-common-dir HEAD^{commit}")) {
+            const c = self.headOf(at) orelse return error.NoCommit;
+            return std.fmt.allocPrint(gpa, "{s}\n{s}/.git\n{s}\n", .{ self.tree(at).path, r.main, self.commits.items[c].id });
+        }
         if (eql(u8, asked, "rev-parse --path-format=absolute --git-common-dir")) return std.fmt.allocPrint(gpa, "{s}/.git\n", .{r.main});
         if (eql(u8, asked, "rev-parse --verify -q HEAD^{commit}")) {
             const c = self.headOf(at) orelse return error.NoCommit;
