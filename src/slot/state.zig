@@ -9,10 +9,19 @@ pub const Entry = struct {
     dst: Stamp,
 };
 
+pub const Built = struct {
+    source: []const u8,
+    head: []const u8,
+    args: u64,
+    files: u64,
+    products: u64,
+};
+
 pub const State = struct {
     source: ?[]const u8 = null,
     head: ?[]const u8 = null,
     used_at: ?i64 = null,
+    built: ?Built = null,
     files: []const Entry = &.{},
 
     pub fn index(self: State, gpa: std.mem.Allocator) !std.StringHashMapUnmanaged(Entry) {
@@ -22,6 +31,26 @@ pub const State = struct {
         return map;
     }
 };
+
+pub fn filesKey(files: []const Entry) u64 {
+    var hasher: std.hash.Wyhash = .init(0);
+    for (files) |entry| {
+        hasher.update(entry.path);
+        hasher.update(&.{0});
+        hasher.update(std.mem.sliceAsBytes(&entry.src));
+        hasher.update(std.mem.sliceAsBytes(&entry.dst));
+    }
+    return hasher.final();
+}
+
+pub fn argsKey(argv: []const []const u8) u64 {
+    var hasher: std.hash.Wyhash = .init(0);
+    for (argv) |word| {
+        hasher.update(word);
+        hasher.update(&.{0});
+    }
+    return hasher.final();
+}
 
 pub fn stampOf(stat: Io.File.Stat) Stamp {
     return .{
