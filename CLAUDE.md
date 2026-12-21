@@ -296,6 +296,7 @@ Do not "simplify" `build.zig`'s separate `test_mod`: reusing the executable's mo
   paths relative to the worktree, which is what lets one worktree's pass count in another.
 - **`dump-package` runs with `--scratch-path` in the repository's `tests/swiftpm`.** Without it SwiftPM
   writes a `.build` folder into each package of the worktree, measured.
+- **A slot's record of its last build is only ever written by a build that skipped or succeeded.** `State.built` (what `sim`'s `Skip` option reads) is cleared by every save that does not carry it, on purpose: the save before a command runs, and the one after a `swift`/`xcodebuild` that is not `sim`'s, drop it, so a failed, interrupted or foreign build can never leave a record to skip on. Carrying it into one of those saves turns a skip into serving products of code that is no longer there. The fingerprint of the products is order-independent because directory walks are not ordered.
 - **Lock holder JSON is read from a stack buffer** and must be copied before parsing: the
   parsed strings point into it.
 

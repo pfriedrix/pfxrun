@@ -822,7 +822,9 @@ const Session = struct {
         var inner = self.app;
         inner.ui = .{ .io = self.io, .out = &log.interface, .err = &said.writer, .divert = true, .failure = &refused.writer };
         var waits: Waits = .{ .report = self.report };
+        var skip: build_cmd.Skip = .{};
         const build_opts: build_cmd.Opts = .{
+            .skip = &skip,
             .argv = argv.items,
             .cwd = checkout.root,
             .products = build.derived_data,
@@ -833,6 +835,7 @@ const Session = struct {
         log.interface.flush() catch {};
         const lines = said.written();
         self.relay(lines);
+        if (status == 0 and skip.skipped) self.report.note(.build_skipped, "build skipped: nothing changed since the last successful build of {s} in slot {d}", .{ build.scheme, skip.slot }, .{ .scheme = build.scheme, .slot = skip.slot });
         if (status != 0) {
             const reason = trim(refused.written());
             if (reason.len > 0) return self.fail(kinds.ofBuild(status), "{s}", .{reason});
@@ -1420,6 +1423,7 @@ const Knobs = struct {
     delete_fails: bool = false,
     clone_fails: bool = false,
     build_fails: bool = false,
+    build_skipped: bool = false,
     branches: Refs = .listed,
     destination: ?[]const u8 = null,
     workspace: ?[]const u8 = null,
@@ -2166,6 +2170,10 @@ const Fake = struct {
         }
         app.ui.info("pfxrun: slot 1: synced 0 changed files in 0ms", .{});
         const log = o.log.?;
+        if (self.knobs.build_skipped) if (o.skip) |skip| {
+            skip.skipped = true;
+            skip.slot = 1;
+        };
         if (self.knobs.build_fails) {
             log.writeAll(build_failed_lines) catch {};
             return 65;
@@ -3603,6 +3611,32 @@ test "a simulator with the run's name on the runtime it picks but of another dev
     try std.testing.expectEqualStrings(fx.sibling_udid, field(values, "udid").string);
     try std.testing.expectEqualStrings("com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro", field(values, "from").string);
     try std.testing.expectEqualStrings(fx.device_type, field(values, "to").string);
+}
+
+test "a build that was skipped is told in a build_skipped note, and the app is still installed and launched" {
+    var fake: Fake = undefined;
+    try fake.init(.{ .devices_json = fx.branch_simulator, .build_skipped = true });
+    defer fake.deinit();
+    try fake.repo(.branch);
+    var o = try fake.buildOpts();
+    o.events = true;
+    try std.testing.expectEqual(@as(u8, 0), fake.sim(o));
+    var noted: ?std.json.ObjectMap = null;
+    var lines = std.mem.splitScalar(u8, trim(fake.err), '\n');
+    while (lines.next()) |text| {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, fake.arena, text, .{});
+        if (value.object.get("note")) |kind| {
+            if (eql(kind.string, "build_skipped")) noted = value.object;
+        }
+    }
+    const note = noted orelse {
+        std.debug.print("no build_skipped event, so a caller cannot tell that no build ran:\n{s}\n", .{fake.err});
+        return error.TestUnexpectedResult;
+    };
+    try std.testing.expectEqualStrings("build", field(note, "step").string);
+    try std.testing.expectEqual(@as(i64, 1), field(field(note, "values").object, "slot").integer);
+    try std.testing.expectEqualStrings("App", field(field(note, "values").object, "scheme").string);
+    try std.testing.expectEqual(@as(usize, 1), count(try fake.calls(), "xcrun simctl launch "));
 }
 
 test "a simulator with the run's name whose device type simctl does not report is used as it is, never deleted on a guess" {

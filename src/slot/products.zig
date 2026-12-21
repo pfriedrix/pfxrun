@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const state_mod = @import("state.zig");
 
 extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
 
@@ -14,6 +15,26 @@ pub fn insideWorktree(worktree: []const u8, path: []const u8) ?[]const u8 {
         return path[worktree.len + 1 ..];
     }
     return null;
+}
+
+pub fn fingerprint(gpa: std.mem.Allocator, io: Io, derived_data: []const u8) ?u64 {
+    const root = std.fs.path.join(gpa, &.{ derived_data, "Build", "Products" }) catch return null;
+    var dir = Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch return null;
+    defer dir.close(io);
+    var walker = dir.walk(gpa) catch return null;
+    defer walker.deinit();
+    var sum: u64 = 0;
+    var count: u64 = 0;
+    while (walker.next(io) catch return null) |entry| {
+        const stat = entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false }) catch return null;
+        var hasher: std.hash.Wyhash = .init(0);
+        hasher.update(entry.path);
+        hasher.update(std.mem.asBytes(&state_mod.stampOf(stat)));
+        sum +%= hasher.final();
+        count += 1;
+    }
+    if (count == 0) return null;
+    return sum +% count;
 }
 
 pub const Outcome = union(enum) {

@@ -17,7 +17,13 @@ const state_mod = @import("../slot/state.zig");
 const sync = @import("../slot/sync.zig");
 const trim = @import("../slot/trim.zig");
 
+pub const Skip = struct {
+    skipped: bool = false,
+    slot: u32 = 0,
+};
+
 pub const Opts = struct {
+    skip: ?*Skip = null,
     argv: []const []const u8 = &.{},
     cwd: ?[]const u8 = null,
     products: ?[]const u8 = null,
@@ -182,7 +188,7 @@ pub fn run(base: app_mod.App, opts: Opts) u8 {
         },
     };
     defer taken.held.release(app.io);
-    return inSlot(app, g, cfg, slots_root, taken, .{ .top = top, .head = head, .cwd = cwd, .argv = argv, .holder = holder, .products = products, .log = opts.log, .watch = opts.watch, .pause = opts.pause });
+    return inSlot(app, g, cfg, slots_root, taken, .{ .top = top, .head = head, .cwd = cwd, .argv = argv, .holder = holder, .products = products, .skip = opts.skip, .log = opts.log, .watch = opts.watch, .pause = opts.pause });
 }
 
 fn inPlace(app: app_mod.App, argv: []const []const u8, cwd: []const u8, products: ?[]const u8) u8 {
@@ -197,6 +203,7 @@ const Call = struct {
     argv: []const []const u8,
     holder: lock.Holder,
     products: ?[]const u8 = null,
+    skip: ?*Skip = null,
     log: ?*Io.Writer = null,
     watch: ?acquire.Watch = null,
     pause: ?acquire.Pause = null,
@@ -250,6 +257,23 @@ fn inSlot(app: app_mod.App, g: git.Git, cfg: config.Config, slots_root: []const 
     const mapped = if (xcode) args_mod.withSharedCache(app.gpa, plain, slot.cache) catch return code.tool_missing else scratch orelse plain;
     if (scratch != null) dropOwnBuildFolder(app, slot, plain, slot_cwd);
 
+    const args_key = state_mod.argsKey(mapped);
+    const files_key = state_mod.filesKey(mirrored.files);
+    if (xcode) if (call.skip) |skip| if (unchanged(app, taken.state.built, call, mirrored.result, args_key, files_key, derived_data)) {
+        state_mod.save(app.gpa, app.io, slot.state, .{
+            .source = call.top,
+            .head = call.head,
+            .used_at = app_mod.nowSeconds(app.io),
+            .files = mirrored.files,
+            .built = taken.state.built,
+        }) catch return refuse(app, code.sync_failed, "sync_failed", "Could not record slot {d}'s state.", .{slot.n});
+        skip.skipped = true;
+        skip.slot = slot.n;
+        if (call.products) |dir| return leaveProducts(app, slot.n, derived_data, dir);
+        app.ui.flush();
+        return 0;
+    };
+
     const permit = acquire.permit(app, slots_root, cfg.slotJobs, call.holder, cfg.slotWait, call.watch, call.pause) catch null;
     const held = permit orelse
         return refuse(app, code.slots_busy, "slots_busy", "{d} builds kept running on this Mac for {d}s; run the same command again.", .{ cfg.slotJobs, cfg.slotWait });
@@ -278,11 +302,16 @@ fn inSlot(app: app_mod.App, g: git.Git, cfg: config.Config, slots_root: []const 
         app.ui.info("pfxrun: the command changed {d} files in slot {d}, not copied back to your worktree:", .{ changed.len, slot.n });
         for (changed[0..@min(changed.len, 10)]) |path| app.ui.info("  {s}", .{path});
     }
+    const built: ?state_mod.Built = if (xcode and call.skip != null and status == 0 and changed.len == 0) recorded: {
+        const products_key = products_mod.fingerprint(app.gpa, app.io, derived_data) orelse break :recorded null;
+        break :recorded .{ .source = call.top, .head = call.head, .args = args_key, .files = files_key, .products = products_key };
+    } else null;
     state_mod.save(app.gpa, app.io, slot.state, .{
         .source = call.top,
         .head = call.head,
         .used_at = app_mod.nowSeconds(app.io),
         .files = mirrored.files,
+        .built = built,
     }) catch {};
     trimLater(app, cfg, std.fs.path.dirname(slot.dir) orelse slot.dir, call.top);
     app.ui.info("pfxrun: slot {d}: {s} exited {d} after {d}.{d}s", .{
@@ -291,6 +320,15 @@ fn inSlot(app: app_mod.App, g: git.Git, cfg: config.Config, slots_root: []const 
     if (status == 0) if (call.products) |dir| return leaveProducts(app, slot.n, derived_data, dir);
     app.ui.flush();
     return status;
+}
+
+fn unchanged(app: app_mod.App, recorded: ?state_mod.Built, call: Call, mirrored: sync.Result, args_key: u64, files_key: u64, derived_data: []const u8) bool {
+    const built = recorded orelse return false;
+    if (mirrored.changed != 0 or mirrored.removed != 0) return false;
+    if (!std.mem.eql(u8, built.source, call.top) or !std.mem.eql(u8, built.head, call.head)) return false;
+    if (built.args != args_key or built.files != files_key) return false;
+    const products_key = products_mod.fingerprint(app.gpa, app.io, derived_data) orelse return false;
+    return built.products == products_key;
 }
 
 fn trimLater(app: app_mod.App, cfg: config.Config, repo_dir: []const u8, top: []const u8) void {
@@ -703,6 +741,192 @@ test "with --products, a successful xcodebuild leaves its products in the worktr
     b.tools.build = "two";
     try std.testing.expectEqual(@as(u8, 0), b.runWith(b.top, &.{ "xcodebuild", "-scheme", "App", "build" }, "DerivedData"));
     try std.testing.expectEqualStrings("two", b.read(new_app) orelse "");
+}
+
+const skip_argv: []const []const u8 = &.{ "xcodebuild", "-project", "Acme.xcodeproj", "-scheme", "App", "build" };
+
+fn runSkipping(b: *Bench, cwd: []const u8, argv: []const []const u8, skip: *Skip) u8 {
+    skip.* = .{};
+    return b.runOpts(.{ .argv = argv, .cwd = cwd, .products = "DerivedData", .skip = skip });
+}
+
+fn builds(b: *Bench) usize {
+    return b.tools.of("xcodebuild").len;
+}
+
+fn skipBench(b: *Bench, arena: std.mem.Allocator, dir: []const u8) !void {
+    try b.init(arena, std.testing.io, dir);
+    try b.file(".gitignore", "DerivedData/\n");
+    try b.file("Acme.xcodeproj/project.pbxproj", "p\n");
+}
+
+test "a build asked to skip does not run xcodebuild again when nothing changed since its last success, and still leaves the products in the worktree" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Bench = undefined;
+    try skipBench(&b, arena, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+    var skip: Skip = .{};
+
+    try std.testing.expectEqual(@as(u8, 0), runSkipping(&b, b.top, skip_argv, &skip));
+    try std.testing.expect(!skip.skipped);
+    try std.testing.expectEqual(@as(usize, 1), builds(&b));
+
+    try Io.Dir.cwd().deleteTree(b.io, try std.fs.path.join(arena, &.{ b.top, "DerivedData" }));
+    try std.testing.expectEqual(@as(u8, 0), runSkipping(&b, b.top, skip_argv, &skip));
+    if (!skip.skipped or builds(&b) != 1) {
+        std.debug.print("an unchanged tree was built again: {d} xcodebuild runs, skipped {any}. Every relaunch pays the ~14 s plan again\n", .{ builds(&b), skip.skipped });
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(@as(u32, 1), skip.slot);
+    try std.testing.expectEqualStrings("built", b.read(new_app) orelse "");
+
+    try std.testing.expectEqual(@as(u8, 0), runSkipping(&b, b.top, skip_argv, &skip));
+    try std.testing.expect(skip.skipped);
+    try std.testing.expectEqual(@as(usize, 1), builds(&b));
+}
+
+test "a build not asked to skip runs xcodebuild every time" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Bench = undefined;
+    try skipBench(&b, arena, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+    try std.testing.expectEqual(@as(u8, 0), b.runWith(b.top, skip_argv, "DerivedData"));
+    try std.testing.expectEqual(@as(u8, 0), b.runWith(b.top, skip_argv, "DerivedData"));
+    try std.testing.expectEqual(@as(usize, 2), builds(&b));
+}
+
+test "one changed file builds again, and the build after it skips" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Bench = undefined;
+    try skipBench(&b, arena, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+    var skip: Skip = .{};
+    try std.testing.expectEqual(@as(u8, 0), runSkipping(&b, b.top, skip_argv, &skip));
+
+    try b.file("App/x.txt", "edited\n");
+    try std.testing.expectEqual(@as(u8, 0), runSkipping(&b, b.top, skip_argv, &skip));
+    if (skip.skipped or builds(&b) != 2) {
+        std.debug.print("an edited file was not built: the app that gets installed is the old one\n", .{});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(@as(u8, 0), runSkipping(&b, b.top, skip_argv, &skip));
+    try std.testing.expect(skip.skipped);
+    try std.testing.expectEqual(@as(usize, 2), builds(&b));
+}
+
+test "a failed build leaves no record, so the next one builds even though nothing changed" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Bench = undefined;
+    try skipBench(&b, arena, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+    var skip: Skip = .{};
+    try std.testing.expectEqual(@as(u8, 0), runSkipping(&b, b.top, skip_argv, &skip));
+
+    try b.file("App/x.txt", "broken\n");
+    b.tools.status = 65;
+    try std.testing.expectEqual(@as(u8, 65), runSkipping(&b, b.top, skip_argv, &skip));
+    b.tools.status = 0;
+    try std.testing.expectEqual(@as(u8, 0), runSkipping(&b, b.top, skip_argv, &skip));
+    if (skip.skipped or builds(&b) != 3) {
+        std.debug.print("a build that failed was followed by a skipped one, so the broken code reads as built\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "different xcodebuild arguments build again, the same ones skip" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Bench = undefined;
+    try skipBench(&b, arena, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+    var skip: Skip = .{};
+    try std.testing.expectEqual(@as(u8, 0), runSkipping(&b, b.top, skip_argv, &skip));
+
+    const other: []const []const u8 = &.{ "xcodebuild", "-project", "Acme.xcodeproj", "-scheme", "App", "-configuration", "Release", "build" };
+    try std.testing.expectEqual(@as(u8, 0), runSkipping(&b, b.top, other, &skip));
+    if (skip.skipped or builds(&b) != 2) {
+        std.debug.print("a build with another configuration was skipped, so the app is not the one asked for\n", .{});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(@as(u8, 0), runSkipping(&b, b.top, other, &skip));
+    try std.testing.expect(skip.skipped);
+    try std.testing.expectEqual(@as(u8, 0), runSkipping(&b, b.top, skip_argv, &skip));
+    try std.testing.expect(!skip.skipped);
+    try std.testing.expectEqual(@as(usize, 3), builds(&b));
+}
+
+test "products that are gone or altered since the build are built again" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Bench = undefined;
+    try skipBench(&b, arena, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+    var skip: Skip = .{};
+    try std.testing.expectEqual(@as(u8, 0), runSkipping(&b, b.top, skip_argv, &skip));
+    const slot = try b.slot();
+    const key = try std.fs.path.join(arena, &.{ slot.derived_data, "Acme" });
+    const products = try std.fs.path.join(arena, &.{ key, "Build", "Products" });
+
+    try Io.Dir.cwd().writeFile(b.io, .{ .sub_path = try std.fs.path.join(arena, &.{ products, "Debug-iphonesimulator", "App.app", "Info.plist" }), .data = "patched by hand" });
+    try std.testing.expectEqual(@as(u8, 0), runSkipping(&b, b.top, skip_argv, &skip));
+    if (skip.skipped or builds(&b) != 2) {
+        std.debug.print("an app changed after the build was installed as the build's result\n", .{});
+        return error.TestUnexpectedResult;
+    }
+
+    try Io.Dir.cwd().deleteTree(b.io, products);
+    try std.testing.expectEqual(@as(u8, 0), runSkipping(&b, b.top, skip_argv, &skip));
+    if (skip.skipped or builds(&b) != 3) {
+        std.debug.print("a build whose products are gone was skipped, so sim finds no app to install\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a build by another worktree, or by another command, in the slot cannot be skipped into" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var b: Bench = undefined;
+    try skipBench(&b, arena, try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena));
+    var skip: Skip = .{};
+    const first = try b.worktree("ab-1");
+    const second = try b.worktree("ab-2");
+    for ([_][]const u8{ first, second }) |tree| {
+        try Io.Dir.cwd().writeFile(b.io, .{ .sub_path = try std.fs.path.join(arena, &.{ tree, ".gitignore" }), .data = "DerivedData/\n" });
+        try Io.Dir.cwd().createDirPath(b.io, try std.fs.path.join(arena, &.{ tree, "Acme.xcodeproj" }));
+        try Io.Dir.cwd().writeFile(b.io, .{ .sub_path = try std.fs.path.join(arena, &.{ tree, "Acme.xcodeproj", "project.pbxproj" }), .data = "p\n" });
+    }
+
+    try std.testing.expectEqual(@as(u8, 0), runSkipping(&b, first, skip_argv, &skip));
+    try std.testing.expectEqual(@as(u8, 0), runSkipping(&b, second, skip_argv, &skip));
+    if (skip.skipped or builds(&b) != 2) {
+        std.debug.print("a worktree reused another worktree's build of the same commit\n", .{});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(@as(u8, 0), runSkipping(&b, second, skip_argv, &skip));
+    try std.testing.expect(skip.skipped);
+
+    try std.testing.expectEqual(@as(u8, 0), b.run(second, &.{ "swift", "build" }));
+    try std.testing.expectEqual(@as(u8, 0), runSkipping(&b, second, skip_argv, &skip));
+    try std.testing.expect(!skip.skipped);
 }
 
 test "a failed xcodebuild leaves the worktree's products as they were and exits with its own code" {

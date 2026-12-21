@@ -36,6 +36,7 @@ pub const Note = enum {
     defaults_retry,
     storekit_kept,
     build,
+    build_skipped,
 };
 
 pub const Watch = struct {
